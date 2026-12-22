@@ -1,0 +1,28 @@
+[models.clef]
+hf_repo = "mlx-community/clef-8bit"
+revision = "1c8887c20827d91cb1b0c6f186e24f5bc5b0e0ce"
+runtime = "clef"
+local_port = 8001
+tailnet_port = 8443
+
+[models.clef-flash]
+hf_repo = "mlx-community/clef-flash-8bit"
+revision = "5a195dc147926b63b1d139691ed4480ca9f92c0e"
+runtime = "clef"
+local_port = 8002
+tailnet_port = 8444
+
+[models.qwen-chat]
+hf_repo = "mlx-community/Qwen3.6-35B-A3B-8bit"
+revision = "e06a74e6236a60c8367e1a3214e83d8b61b637b0"
+runtime = "mlx-lm"
+local_port = 8003
+tailnet_port = 9443
+
+[slots.decision]
+models = ["clef", "clef-flash"]
+default = "clef"
+
+[slots.chat]
+models = ["qwen-chat"]
+default = "qwen-chat"
