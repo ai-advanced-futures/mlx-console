@@ -3,7 +3,8 @@
 //!     cargo run --example stage -- 160x45 busy shot:/tmp/busy.png press:enter sleep:300 text
 //!
 //! The first word is the size. The second word is a scene from `tests/all/stage/scenes.rs`, or
-//! `live:FOLDER` to use a real server with this folder as its home.
+//! `live:FOLDER` to use a real server with this folder as its home. The words `light` and `frame`
+//! change all pictures: they get light colors, or a thin line with round corners.
 
 #[path = "../tests/all/stage/mod.rs"]
 mod stage;
@@ -33,7 +34,8 @@ async fn main() {
         }
         None => Some(Puppet::open(&world, &scenes::scene(&words[1]))),
     };
-    let colors = if words.iter().any(|word| word == "light") { LIGHT } else { DARK };
+    let has = |wanted: &str| words.iter().any(|word| word == wanted);
+    let colors = if has("light") { LIGHT } else { DARK };
     let screen = Screen::open_with(&world, width, height, colors, &env);
     tokio::time::sleep(Duration::from_millis(700)).await;
     for word in &words[2..] {
@@ -70,9 +72,10 @@ async fn main() {
                     let numbers: Vec<u16> = part.split(',').map(|number| number.parse().unwrap()).collect();
                     (path, Some(numbers.try_into().unwrap()))
                 });
-                screen.picture(Path::new(path), part, scale);
+                screen.picture(Path::new(path), part, scale, has("frame"));
             }
-            "light" => {}
+            // These words are for all pictures.
+            "dark" | "light" | "frame" => {}
             _ => panic!("unknown step: {word}"),
         }
         tokio::time::sleep(Duration::from_millis(30)).await;

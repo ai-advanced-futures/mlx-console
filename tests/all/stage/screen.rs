@@ -250,7 +250,7 @@ impl Screen {
     }
 
     /// Draws the screen into a PNG file. `part` is x, y, width, and height in cells.
-    pub fn picture(&self, path: &Path, part: Option<[u16; 4]>, scale: u32) {
+    pub fn picture(&self, path: &Path, part: Option<[u16; 4]>, scale: u32, has_frame: bool) {
         let fonts = Path::new(&std::env::var("HOME").unwrap_or_default()).join("Library/Fonts");
         let own = std::fs::read(fonts.join("JetBrainsMonoNerdFontMono-Regular.ttf"));
         let data = own.or_else(|_| std::fs::read("/System/Library/Fonts/SFNSMono.ttf")).unwrap();
@@ -287,7 +287,8 @@ impl Screen {
                 }
             }
         }
-        image.save(path);
+        let frame = if has_frame { scale as f32 } else { 0.0 };
+        image.save(path, frame, mix(self.colors.back, self.colors.text, 0.2));
     }
 }
 
@@ -422,11 +423,22 @@ impl Image {
         }
     }
 
-    fn save(&self, path: &Path) {
+    /// Writes a PNG file. A frame is a line of this width with round corners, as a window has it.
+    fn save(&self, path: &Path, frame: f32, color: Rgb) {
+        let radius = 10.0 * frame;
+        let mut pixels = Vec::with_capacity(self.pixels.len() / 3 * 4);
+        for (at, old) in (0..).zip(self.pixels.as_chunks().0) {
+            // The distance to the edge of the picture. It is negative inside, and the corners are outside.
+            let out = |at: u32, size: u32| (at as f32 + 0.5 - size as f32 / 2.0).abs() - size as f32 / 2.0 + radius;
+            let (x, y) = (out(at % self.width, self.width), out(at / self.width, self.height));
+            let edge = x.max(0.0).hypot(y.max(0.0)) + x.max(y).min(0.0) - radius;
+            pixels.extend(mix(*old, color, (edge + frame + 0.5).clamp(0.0, 1.0)));
+            pixels.push((255.0 * (0.5 - edge).clamp(0.0, 1.0)) as u8);
+        }
         let mut encoder = png::Encoder::new(BufWriter::new(File::create(path).unwrap()), self.width, self.height);
-        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        encoder.write_header().unwrap().write_image_data(&self.pixels).unwrap();
+        encoder.write_header().unwrap().write_image_data(&pixels).unwrap();
     }
 }
 
