@@ -144,6 +144,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_reason_can_come_after_the_end() {
+        crate::area::close();
         let log = Arc::new(Log::default());
         log.add("ValueError: of the program before");
         let mut guard = Command::new("/usr/bin/true").process_group(0).spawn().unwrap();

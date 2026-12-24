@@ -1,5 +1,8 @@
 //! Runs two MLX models on a Mac: one for decisions, one for text.
 
+#[cfg(test)]
+#[path = "../tests/all/stage/area.rs"]
+mod area;
 mod client;
 mod config;
 mod download;
