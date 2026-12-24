@@ -279,6 +279,33 @@ mod tests {
     }
 
     #[test]
+    fn odd_folders_do_no_harm() {
+        let hub = tempfile::tempdir().unwrap();
+        let at = |path: &str| hub.path().join(path);
+        put(at("models--org--file"), "");
+        fs::create_dir(at("models--org--empty")).unwrap();
+        put(at("models--org--flat/snapshots"), "");
+        put(at("models--org--deep/snapshots/abc/config.json/a"), "");
+        fs::create_dir_all(at("models--org--loop/snapshots")).unwrap();
+        symlink("abc", at("models--org--loop/snapshots/abc")).unwrap();
+        model(&at("models--org--text/snapshots/abc"), "qwen3", &["model.safetensors"]);
+        put(at("models--org--text/snapshots/abc/config.json"), "{");
+        assert_eq!((scan(hub.path()).models, scan(hub.path()).left_out.len()), (vec![], 6));
+
+        // Without a correct name of the main version, the newest complete one is in use.
+        for revision in ["old", "new"] {
+            model(&at("models--org--chat/snapshots").join(revision), "qwen3", &["model.safetensors"]);
+        }
+        put(at("models--org--chat/snapshots/.DS_Store"), "");
+        put(at("models--org--chat/refs/main/a"), "old");
+        let time = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        fs::File::open(at("models--org--chat/snapshots/new")).unwrap().set_modified(time).unwrap();
+        assert!(scan(hub.path()).models[0].path.ends_with("new"));
+        fs::remove_file(at("models--org--chat/snapshots/new/tokenizer.json")).unwrap();
+        assert!(scan(hub.path()).models[0].path.ends_with("old"));
+    }
+
+    #[test]
     fn other_folders_give_models_too() {
         let folder = tempfile::tempdir().unwrap();
         model(&folder.path().join("mine"), "qwen3", &["model.safetensors"]);

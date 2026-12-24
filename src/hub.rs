@@ -14,6 +14,8 @@ use std::time::Duration;
 
 /// The number of models that one search shows.
 const SHOWN: usize = 30;
+/// The pause before the second try. Each pause after it is two times as long.
+const PAUSE: Duration = Duration::from_millis(if cfg!(debug_assertions) { 5 } else { 1_000 });
 
 pub struct Hub {
     http: reqwest::Client,
@@ -86,6 +88,31 @@ impl Item {
         let is_weight = |file: &&Sibling| file.rfilename.ends_with(".safetensors") && !file.rfilename.contains('/');
         self.siblings.iter().filter(is_weight).filter_map(|file| file.size).sum()
     }
+
+    /// The files that the model needs.
+    fn repo(self) -> Result<Repo> {
+        let skill = self.skill().map_err(|reason| anyhow!("{reason}"))?;
+        let is_hex = |text: &str| !text.is_empty() && text.chars().all(|letter| letter.is_ascii_hexdigit());
+        let mut files = Vec::new();
+        for file in self.siblings {
+            // The name becomes a path on this Mac, so it must stay in the model folder.
+            let is_safe = file.rfilename.split('/').all(|part| !matches!(part, "" | "." | ".."));
+            let (etag, is_large) = match (file.lfs, file.blob_id) {
+                (Some(lfs), _) => (lfs.sha256, true),
+                (None, blob) => (blob.unwrap_or_default(), false),
+            };
+            if !is_safe || !is_hex(&etag) {
+                bail!("the file {} has a name that is not correct", file.rfilename);
+            }
+            if is_wanted(&file.rfilename) {
+                files.push(RemoteFile { name: file.rfilename, size: file.size.unwrap_or(0), etag, is_large });
+            }
+        }
+        if !is_hex(&self.sha) || files.is_empty() {
+            bail!("the model has no files");
+        }
+        Ok(Repo { revision: self.sha, files, skill })
+    }
 }
 
 impl Hub {
@@ -96,7 +123,7 @@ impl Hub {
         Hub::at(site, (site == REAL).then_some(saved_token))
     }
 
-    fn at(site: &str, login: Option<fn() -> Option<String>>) -> Result<Hub> {
+    pub fn at(site: &str, login: Option<fn() -> Option<String>>) -> Result<Hub> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(30))
@@ -182,28 +209,7 @@ impl Hub {
     }
 
     pub async fn repo(&self, id: &str, revision: Option<&str>) -> Result<Repo> {
-        let item = self.item(id, revision).await?;
-        let skill = item.skill().map_err(|reason| anyhow!("{reason}"))?;
-        let is_hex = |text: &str| !text.is_empty() && text.chars().all(|letter| letter.is_ascii_hexdigit());
-        let mut files = Vec::new();
-        for file in item.siblings {
-            // The name becomes a path on this Mac, so it must stay in the model folder.
-            let is_safe = file.rfilename.split('/').all(|part| !matches!(part, "" | "." | ".."));
-            let (etag, is_large) = match (file.lfs, file.blob_id) {
-                (Some(lfs), _) => (lfs.sha256, true),
-                (None, blob) => (blob.unwrap_or_default(), false),
-            };
-            if !is_safe || !is_hex(&etag) {
-                bail!("the file {} has a name that is not correct", file.rfilename);
-            }
-            if is_wanted(&file.rfilename) {
-                files.push(RemoteFile { name: file.rfilename, size: file.size.unwrap_or(0), etag, is_large });
-            }
-        }
-        if !is_hex(&item.sha) || files.is_empty() {
-            bail!("the model has no files");
-        }
-        Ok(Repo { revision: item.sha, files, skill })
+        self.item(id, revision).await?.repo()
     }
 
     pub fn file(&self, id: &str, revision: &str, name: &str) -> Source {
@@ -213,7 +219,7 @@ impl Hub {
 
     /// Reads the bytes `from..to` of a file. `count` gets the size of each part that arrives.
     pub async fn read(&self, source: &Source, from: u64, to: u64, count: &impl Fn(i64)) -> Result<Vec<u8>> {
-        let mut wait = Duration::from_secs(1);
+        let mut wait = PAUSE;
         loop {
             let mut bytes = Vec::with_capacity((to - from) as usize);
             let direct = source.direct.lock().unwrap().clone();
@@ -224,6 +230,10 @@ impl Hub {
                 while let Some(part) = answer.chunk().await? {
                     count(part.len() as i64);
                     bytes.extend(part);
+                    // A site without ranges sends the complete file each time.
+                    if bytes.len() as u64 > to - from {
+                        break;
+                    }
                 }
                 if bytes.len() as u64 != to - from {
                     bail!(Busy(format!("Hugging Face sent {} bytes, not {}", bytes.len(), to - from)));
@@ -235,7 +245,7 @@ impl Hub {
             // A direct address works for one hour only.
             *source.direct.lock().unwrap() = None;
             let final_answer = problem.is::<Refused>() && direct.is_none();
-            if final_answer || wait > Duration::from_secs(16) {
+            if final_answer || wait > PAUSE * 16 {
                 return Err(problem);
             }
             tokio::time::sleep(wait).await;
@@ -331,11 +341,21 @@ fn saved_token() -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use axum::Router;
+    use axum::body::Body;
     use axum::http::HeaderMap;
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::Relaxed};
+
+    /// Starts a site with these pages. The result is its address.
+    pub async fn site(pages: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async { axum::serve(listener, pages).await });
+        address
+    }
 
     #[tokio::test]
     async fn a_new_login_works_without_a_restart() {
@@ -346,10 +366,7 @@ mod tests {
                 _ => (axum::http::StatusCode::UNAUTHORIZED, ""),
             }
         };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let site = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, Router::new().fallback(page)).await });
-
+        let site = site(Router::new().fallback(page)).await;
         let login = || Some(["old", "new"][LOGINS.fetch_add(1, Relaxed).min(1)].to_string());
         let hub = Hub::at(&site, Some(login)).unwrap();
         let problem = hub.search(Role::Inference, "").await.err().unwrap();
@@ -358,6 +375,44 @@ mod tests {
         // The site of another company never gets the login.
         let other = Hub::at(&site, None).unwrap();
         assert!(other.search(Role::Inference, "").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_site_without_ranges_does_not_fill_the_memory() {
+        let endless = || async {
+            Body::from_stream(futures_util::stream::repeat_with(|| Ok::<_, std::io::Error>(vec![0_u8; 1000])))
+        };
+        let hub = Hub::at(&site(Router::new().fallback(endless)).await, None).unwrap();
+        let count = AtomicI64::new(0);
+        let add = |bytes| assert!(count.fetch_add(bytes, Relaxed) < 100_000, "the answer has no end");
+        let source = hub.file("org/name", "abc", "model.safetensors");
+        let end = tokio::time::timeout(Duration::from_secs(60), hub.read(&source, 5_000, 9_000, &add)).await;
+        let problem = end.expect("the read must end").unwrap_err();
+        assert!(can_work_later(&problem) && problem.to_string().ends_with("bytes, not 4000"), "{problem}");
+        assert_eq!(count.into_inner(), 0);
+    }
+
+    #[test]
+    fn the_files_of_a_model_stay_in_its_folder() {
+        let repo = |name: &str, etag: &str| {
+            let files = json!([
+                {"rfilename": name, "size": 7, "blobId": etag},
+                {"rfilename": "model.safetensors", "size": 9, "blobId": "1", "lfs": {"sha256": "ff00"}},
+                {"rfilename": "model.gguf", "size": 5, "blobId": "2"},
+            ]);
+            let item = json!({"id": "org/name", "sha": "abc", "config": {"model_type": "qwen3"}, "siblings": files});
+            serde_json::from_value::<Item>(item).unwrap().repo()
+        };
+        let good = repo("a/b.json", "0a").unwrap();
+        let files: Vec<_> =
+            good.files.iter().map(|file| (file.name.as_str(), file.etag.as_str(), file.is_large)).collect();
+        assert_eq!(files, [("a/b.json", "0a", false), ("model.safetensors", "ff00", true)]);
+        for name in ["../a", "a/../../b", "/etc/a", "a//b", "", ".", "a/"] {
+            assert!(repo(name, "0a").is_err(), "{name}");
+        }
+        for etag in ["", "../a", "0a/b", "x"] {
+            assert!(repo("a.json", etag).is_err(), "{etag}");
+        }
     }
 
     #[test]

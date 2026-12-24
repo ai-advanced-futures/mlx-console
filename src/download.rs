@@ -15,17 +15,18 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 use tokio::task::{AbortHandle, block_in_place, yield_now};
 use tokio::time::{Instant, sleep};
 
-/// The size of one request, and the number of requests at the same time.
-const PART: u64 = 4 << 20;
+/// The size of one request, and the number of requests at the same time. The tests have small files.
+const PART: u64 = if cfg!(debug_assertions) { 64 << 10 } else { 4 << 20 };
 const PARALLEL: usize = 12;
 /// Disk space that stays free.
 const SPARE: u64 = 2_000_000_000;
 /// The pause before a new try when the connection is away.
-const PAUSE: Duration = Duration::from_secs(5);
+const PAUSE: Duration = Duration::from_millis(if cfg!(debug_assertions) { 100 } else { 5_000 });
 
 const FILE: &str = "downloads.json";
 
@@ -115,10 +116,18 @@ impl Downloads {
                     result => break result,
                 }
             };
-            server.downloads.jobs.lock().unwrap().entry(model.clone()).or_default().task = None;
+            {
+                let mut jobs = server.downloads.jobs.lock().unwrap();
+                // The user can stop a download at its last moment. Then this is not its result any more.
+                if jobs.get_mut(&model).and_then(|job| job.task.take()).is_none() {
+                    return;
+                }
+                if result.is_ok() {
+                    jobs.remove(&model);
+                }
+            }
             match result {
                 Ok(()) => {
-                    server.downloads.jobs.lock().unwrap().remove(&model);
                     server.board.change(|state| state.downloads.retain(|download| download.model != model));
                     server.downloads.save(&server);
                     server.downloaded(role, &model);
@@ -135,10 +144,16 @@ impl Downloads {
     }
 
     pub fn stop(&self, server: &Server, model: &str) {
-        let mut names = BTreeSet::new();
-        if let Some(job) = self.jobs.lock().unwrap().get_mut(model) {
-            job.task.take().inspect(AbortHandle::abort);
-            names.extend(job.blobs.iter().cloned());
+        let job = self.jobs.lock().unwrap().get_mut(model).map(|job| (job.task.take(), job.blobs.clone()));
+        let (task, names) = job.unwrap_or_default();
+        if let Some(task) = task {
+            task.abort();
+            // The task can write one more part. The next one must not start before that.
+            block_in_place(|| {
+                while !task.is_finished() {
+                    thread::sleep(Duration::from_millis(1))
+                }
+            });
         }
         // The parts that were on their way are lost. Only the bytes on the disk count.
         let blobs = model_folder(&paths::hub(), model).join("blobs");
@@ -172,12 +187,13 @@ impl Downloads {
             let repo = self.hub.repo(model, revision).await?;
             let weights = repo.files.iter().filter(|file| file.name.ends_with(".safetensors"));
             let size = weights.map(|file| file.size).sum();
-            let total = contents(&repo.files).iter().map(|file| file.size).sum();
+            let contents = contents(&repo.files);
+            let total = contents.iter().map(|file| file.size).sum();
             self.edit(server, model, |download| {
                 (download.size, download.total, download.own_program) = (size, total, repo.skill.own_program);
             });
             let folder = model_folder(&paths::hub(), model);
-            let blobs: Vec<String> = repo.files.iter().map(|file| file.etag.clone()).collect();
+            let blobs: Vec<String> = contents.iter().map(|file| file.etag.clone()).collect();
             // After a stop, the owner can have changed the model. Then the old parts have no use.
             let mut old = {
                 let mut jobs = self.jobs.lock().unwrap();
@@ -185,6 +201,8 @@ impl Downloads {
             };
             old.retain(|name| !blobs.contains(name));
             remove(&folder, &old);
+            // The next server must know the files, also if this one ends by force.
+            self.save(server);
             fetch(&self.hub, &paths::hub(), model, &repo.revision, &repo.files, &progress).await?;
             // The cache keeps the commit of a branch or a tag in a file with that name.
             let name = revision.unwrap_or("main");
@@ -217,7 +235,7 @@ impl Downloads {
                     (download.done, download.rate, download.problem) = (done.max(0) as u64, rate.max(0.0), None);
                 });
             }
-            if count % 20 == 4 {
+            if count % 20 == 19 {
                 self.save(server);
             }
         }
@@ -278,28 +296,21 @@ async fn fetch(
     let is_complete = |file: &RemoteFile| size(&blobs.join(&file.etag)) == Some(file.size);
     let here = |file: &&RemoteFile| match is_complete(file) {
         true => file.size,
-        false => size(&part(file)).unwrap_or(0).min(file.size),
+        // A part that is too large starts from zero.
+        false => size(&part(file)).filter(|size| *size <= file.size).unwrap_or(0),
     };
     let total: u64 = contents.iter().map(|file| file.size).sum();
     let done: u64 = contents.iter().map(here).sum();
     progress.done.store(done as i64, Relaxed);
     progress.total.store(total, Relaxed);
-    let free = free_space(cache);
-    if total - done + SPARE > free {
-        bail!(
-            "the disk has {} free. The download needs {}, and {} must stay free",
-            gigabytes(free),
-            gigabytes(total - done),
-            gigabytes(SPARE)
-        );
-    }
-
     for file in contents {
         if !is_complete(file) {
+            // Before each file, because other downloads use the same disk.
+            check_space(total - progress.done.load(Relaxed) as u64, free_space(cache))?;
             let source = hub.file(id, revision, &file.name);
             let part = part(file);
             fetch_file(hub, &source, file, &part, progress).await?;
-            fs::rename(&part, blobs.join(&file.etag))?;
+            fs::rename(&part, blobs.join(&file.etag)).context("cannot write to the disk")?;
         }
     }
     let snapshot = folder.join("snapshots").join(revision);
@@ -315,11 +326,24 @@ async fn fetch(
     Ok(())
 }
 
+/// An error if the missing bytes do not leave some free space.
+fn check_space(missing: u64, free: u64) -> Result<()> {
+    if missing + SPARE > free {
+        bail!(
+            "the disk has {} free. The download needs {}, and {} must stay free",
+            gigabytes(free),
+            gigabytes(missing),
+            gigabytes(SPARE)
+        );
+    }
+    Ok(())
+}
+
 /// Adds the missing end of a file, in order, so that the file can grow later from where it stopped.
 async fn fetch_file(hub: &Hub, source: &Source, file: &RemoteFile, path: &Path, progress: &Progress) -> Result<()> {
-    let have = size(path).unwrap_or(0);
-    if have > file.size {
-        fs::remove_file(path)?;
+    let mut output = OpenOptions::new().read(true).append(true).create(true).open(path)?;
+    if output.metadata()?.len() > file.size {
+        output.set_len(0)?;
     }
     // The name of a large file is its SHA-256. The name of a small file is its Git checksum.
     let mut hash = digest::Context::new(match file.is_large {
@@ -329,11 +353,7 @@ async fn fetch_file(hub: &Hub, source: &Source, file: &RemoteFile, path: &Path, 
     if !file.is_large {
         hash.update(format!("blob {}\0", file.size).as_bytes());
     }
-    let have = match have <= file.size && have > 0 {
-        true => read_into(path, &mut hash).await?,
-        false => 0,
-    };
-    let mut output = OpenOptions::new().create(true).append(true).open(path)?;
+    let have = read_into(&mut output, &mut hash).await?;
     let count = |bytes: i64| {
         progress.done.fetch_add(bytes, Relaxed);
     };
@@ -357,8 +377,7 @@ async fn fetch_file(hub: &Hub, source: &Source, file: &RemoteFile, path: &Path, 
 }
 
 /// Adds a file to the hash. This takes some time for a large file, so a stop of the download can end it.
-async fn read_into(path: &Path, hash: &mut digest::Context) -> Result<u64> {
-    let mut file = File::open(path)?;
+async fn read_into(file: &mut File, hash: &mut digest::Context) -> Result<u64> {
     let mut buffer = vec![0; 4 << 20];
     let mut total = 0;
     loop {
@@ -421,4 +440,82 @@ fn gigabytes(bytes: u64) -> String {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::tests::site;
+    use axum::Router;
+    use axum::http::HeaderMap;
+    use tempfile::TempDir;
+
+    const SIZE: usize = 5 * PART as usize + 321;
+
+    fn bytes() -> Vec<u8> {
+        (0..SIZE).map(|at| (at * 7 + at / 251) as u8).collect()
+    }
+
+    /// A folder for a model with one file, and a site that has this file.
+    async fn world() -> (TempDir, Hub, RemoteFile) {
+        let page = |headers: HeaderMap| async move {
+            let range = headers["range"].to_str().unwrap().strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+            bytes()[range.0.parse().unwrap()..=range.1.parse().unwrap()].to_vec()
+        };
+        let hub = Hub::at(&site(Router::new().fallback(page)).await, None).unwrap();
+        let etag = hex(digest::digest(&digest::SHA256, &bytes()).as_ref());
+        let name = "model.safetensors".to_string();
+        (tempfile::tempdir().unwrap(), hub, RemoteFile { name, size: SIZE as u64, etag, is_large: true })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_continues_from_each_size() {
+        let (cache, hub, file) = world().await;
+        let blobs = cache.path().join("models--org--name/blobs");
+        let (part, blob) = (blobs.join(format!("{}.incomplete", file.etag)), blobs.join(&file.etag));
+        fs::create_dir_all(&blobs).unwrap();
+        // The last one is too large, so it starts from zero.
+        for have in [0, 1, PART as usize, SIZE, SIZE + 1] {
+            fs::write(&part, [bytes(), vec![0]].concat().split_at(have).0).unwrap();
+            let progress = Progress::default();
+            fetch(&hub, cache.path(), "org/name", "abc", std::slice::from_ref(&file), &progress).await.unwrap();
+            assert_eq!((progress.done.into_inner(), progress.total.into_inner()), (SIZE as i64, SIZE as u64), "{have}");
+            assert!(
+                fs::read(cache.path().join("models--org--name/snapshots/abc").join(&file.name)).unwrap() == bytes()
+            );
+            assert!(!part.exists());
+            fs::remove_file(&blob).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_the_files_of_the_download_go_away() {
+        let folder = tempfile::tempdir().unwrap();
+        let model = folder.path().join("models--org--name");
+        let at = |name: &str| model.join(name);
+        let list = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        fs::create_dir_all(at("blobs")).unwrap();
+        fs::create_dir_all(at("snapshots/old/extra")).unwrap();
+        for name in ["both", "new", "half.incomplete", "other"] {
+            fs::write(at("blobs").join(name), "").unwrap();
+        }
+        symlink("../../../blobs/both", at("snapshots/old/extra/a")).unwrap();
+        remove(&model, &list(&["both", "new", "half", "gone"]));
+        let left = fs::read_dir(at("blobs")).unwrap().map(|file| file.unwrap().file_name().into_string().unwrap());
+        assert_eq!(left.collect::<BTreeSet<_>>(), list(&["both", "other"]).into_iter().collect());
+        assert!(at("snapshots/old/extra/a").exists());
+        // Without another model, the folder goes away.
+        fs::remove_dir_all(at("snapshots/old")).unwrap();
+        remove(&model, &list(&["both", "other"]));
+        assert!(!model.exists() && folder.path().exists());
+    }
+
+    #[test]
+    fn some_space_stays_free() {
+        assert!(check_space(5_000_000_000, 7_000_000_000).is_ok());
+        assert_eq!(
+            check_space(5_000_000_001, 7_000_000_000).unwrap_err().to_string(),
+            "the disk has 7.0 GB free. The download needs 5.0 GB, and 2.0 GB must stay free"
+        );
+    }
 }
