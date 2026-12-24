@@ -108,7 +108,8 @@ impl Downloads {
             };
             {
                 let mut jobs = server.downloads.jobs.lock().unwrap();
-                // The user can stop a download at its last moment. Then this is not its result any more.
+                // The user can stop a download at its last moment. Then this is not its result any more, and
+                // the order to stop waits for this task. So the task must not wait for an order now.
                 if jobs.get_mut(&model).and_then(|job| job.task.take()).is_none() {
                     return;
                 }
@@ -137,13 +138,7 @@ impl Downloads {
         let job = self.jobs.lock().unwrap().get_mut(model).map(|job| (job.task.take(), job.blobs.clone()));
         let (task, names) = job.unwrap_or_default();
         if let Some(task) = task {
-            task.abort();
-            // The task can write one more part. The next one must not start before that.
-            block_in_place(|| {
-                while !task.is_finished() {
-                    thread::sleep(Duration::from_millis(1))
-                }
-            });
+            end(&task);
         }
         // The parts that were on their way are lost. Only the bytes on the disk count.
         let blobs = model_folder(&paths::hub(), model).join("blobs");
@@ -316,6 +311,16 @@ async fn fetch(
     Ok(())
 }
 
+/// Stops a task and waits for its end. It can write one more part, and the next task must not start before that.
+fn end(task: &AbortHandle) {
+    task.abort();
+    block_in_place(|| {
+        while !task.is_finished() {
+            thread::sleep(Duration::from_millis(1))
+        }
+    });
+}
+
 /// An error if the missing bytes do not leave some free space.
 fn check_space(missing: u64, free: u64) -> Result<()> {
     if missing + SPARE > free {
@@ -438,6 +443,7 @@ mod tests {
     use crate::hub::tests::site;
     use axum::Router;
     use axum::http::HeaderMap;
+    use std::sync::atomic::AtomicBool;
     use tempfile::TempDir;
 
     const SIZE: usize = 5 * PART as usize + 321;
@@ -476,6 +482,25 @@ mod tests {
             assert!(!part.exists());
             fs::remove_file(&blob).unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_task_writes_nothing_more() {
+        static WRITES: AtomicBool = AtomicBool::new(false);
+        let task = tokio::spawn(async {
+            loop {
+                WRITES.store(true, Relaxed);
+                // A slow disk.
+                thread::sleep(Duration::from_millis(50));
+                WRITES.store(false, Relaxed);
+                yield_now().await;
+            }
+        });
+        while !WRITES.load(Relaxed) {
+            yield_now().await;
+        }
+        end(&task.abort_handle());
+        assert!(!WRITES.load(Relaxed));
     }
 
     #[test]

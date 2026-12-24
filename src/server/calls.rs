@@ -285,8 +285,8 @@ mod tests {
         assert!(exact.tokens_in == 9 && exact.tokens_out == 11 && (exact.speed - 200.0).abs() < 0.1, "{exact:?}");
         let other = call(0, &[10, 20], json!({"total_tokens": 12}), 30);
         assert_eq!((other.tokens_in, other.tokens_out), (0, 2));
-        // Two tokens in one packet do not make a speed of a million tokens each second.
-        assert_eq!(call(0, &[10, 10], Value::Null, 11).speed, 0.0);
+        // Two tokens that arrive together do not make a speed of 1,000 tokens each second.
+        assert_eq!(call(0, &[10, 11], Value::Null, 12).speed, 0.0);
         // An answer in one piece: the speed is the average for the complete time.
         let piece = call(0, &[], json!({"input_tokens": 9, "output_tokens": 50}), 500);
         assert!(piece.first.is_none() && (piece.speed - 100.0).abs() < 0.1, "{piece:?}");

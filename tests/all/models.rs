@@ -6,7 +6,7 @@ use crate::stage::scenes::Dice;
 use crate::stage::{self, CHAT, DECIDE, World, http, question, talk, until};
 use serde_json::json;
 use std::fs;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::time::{Duration, Instant};
@@ -304,12 +304,20 @@ async fn no_model_stays_when_the_server_is_killed() {
 async fn a_program_does_not_keep_a_port_of_the_server_open() {
     let (world, test) = (World::new(), std::process::id().to_string());
     let port = TcpListener::bind("127.0.0.1:0").unwrap();
-    // SAFETY: this only changes that new programs get a copy.
-    unsafe { libc::fcntl(port.as_raw_fd(), libc::F_SETFD, 0) };
-    let mut guard = world.command(&["guard", &test, "/bin/sleep", "60"]).process_group(0).spawn().unwrap();
-    let address = port.local_addr().unwrap();
+    let (address, file) = (port.local_addr().unwrap(), port.as_raw_fd());
+    let mut guard = world.command(&["guard", &test, "/bin/sh", "-c", "touch runs; sleep 60"]);
+    // SAFETY: `fcntl` is safe to call between fork and exec. No other program gets a copy.
+    unsafe {
+        guard.pre_exec(move || {
+            libc::fcntl(file, libc::F_SETFD, 0);
+            Ok(())
+        })
+    };
+    let mut guard = guard.process_group(0).spawn().unwrap();
+    until("the program runs", || world.path("runs").exists()).await;
     drop(port);
-    until("the port is closed", || TcpStream::connect(address).is_err()).await;
+    until("the port is free", || TcpListener::bind(address).is_ok()).await;
+    assert!(guard.try_wait().unwrap().is_none());
     stage::signal(guard.id() as i32, libc::SIGTERM);
     guard.wait().unwrap();
 }

@@ -384,7 +384,8 @@ async fn a_download_that_ends_when_nobody_wants_it_is_complete_or_gone() {
     let mut dice = Dice(1);
     for _ in 0..60 {
         link.order(download(Inference, "org/writer")).await;
-        tokio::time::sleep(Duration::from_millis(dice.roll(12) as u64)).await;
+        // The critical moment is short, so the pauses are in microseconds.
+        tokio::time::sleep(Duration::from_micros(dice.roll(12_000) as u64)).await;
         link.order(Order::ForgetDownload { model: "org/writer".into() }).await;
         link.settle().await;
         assert!(link.state.downloads.is_empty());
