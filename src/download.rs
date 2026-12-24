@@ -503,6 +503,25 @@ mod tests {
         assert!(!WRITES.load(Relaxed));
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_ends_the_check_of_a_large_file() {
+        let (cache, hub, mut file) = world().await;
+        let folder = cache.path().to_path_buf();
+        let part = folder.join(format!("models--org--name/blobs/{}.incomplete", file.etag));
+        file.size = 16 << 30;
+        fs::create_dir_all(part.parent().unwrap()).unwrap();
+        // These zeros use no space on the disk.
+        File::create(&part).unwrap().set_len(file.size).unwrap();
+        let task = tokio::spawn(async move {
+            let _ = fetch(&hub, &folder, "org/name", "abc", &[file], &Progress::default()).await;
+        });
+        sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished());
+        let start = Instant::now();
+        end(&task.abort_handle());
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+    }
+
     #[test]
     fn only_the_files_of_the_download_go_away() {
         let folder = tempfile::tempdir().unwrap();
