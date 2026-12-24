@@ -50,7 +50,7 @@ async fn a_program_that_cannot_write_text_any_more_starts_again() {
     link.choose(Inference, "org/writer").await;
     let old = world.programs();
     let mut ask = talk(false, 1);
-    ask["messages"] = json!("boom");
+    ask["messages"] = json!([{"role": "user", "content": "boom"}]);
     assert_eq!(world.post(Inference, CHAT, ask).await.0, 404);
     link.wait("the end of the program", |state| state.inference.status != Status::Ready).await;
     // The next call waits for the new start.
@@ -66,7 +66,7 @@ async fn a_model_that_stops_by_itself_starts_again_three_times() {
     let mut link = world.start().await;
     link.choose(Inference, "org/writer").await;
     let mut ask = talk(false, 1);
-    ask["messages"] = json!("boom");
+    ask["messages"] = json!([{"role": "user", "content": "boom"}]);
     for _ in 0..3 {
         let old = world.programs();
         assert_eq!(world.post(Inference, CHAT, ask.clone()).await.0, 503);
@@ -399,7 +399,7 @@ async fn random_orders_end_as_the_last_one_says() {
             _ => {
                 let path = [DECIDE, CHAT][role as usize];
                 let mut ask = [question("boom"), talk(false, 1)][role as usize].clone();
-                ask["messages"] = json!("boom");
+                ask["messages"] = json!([{"role": "user", "content": "boom"}]);
                 let send = http().post(world.url(role, path)).body(ask.to_string()).send();
                 let _ = tokio::time::timeout(Duration::from_millis(50), send).await;
             }

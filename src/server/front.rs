@@ -265,6 +265,9 @@ fn check(path: &str, ask: &Map<String, Value>) -> Result<(), (StatusCode, String
         return Err((StatusCode::NOT_FOUND, text));
     }
     let get = |name| ask.get(name).unwrap_or(&Value::Null);
+    let is_message = |message: &Value| message["role"].is_string();
+    let has_messages =
+        path != TEXT_PATHS[0] || get("messages").as_array().is_some_and(|all| all.iter().all(is_message));
     let has_prompt = path != TEXT_PATHS[1] || get("prompt").as_str().is_some_and(|text| !text.is_empty());
     let has_stop = match get("stop") {
         Value::Array(texts) => texts.iter().all(Value::is_string),
@@ -274,6 +277,7 @@ fn check(path: &str, ask: &Map<String, Value>) -> Result<(), (StatusCode, String
     let has_bias = bias.all(|(token, value)| token.trim().parse::<i64>().is_ok() && value.is_number());
     let has_seed = !get("seed").is_number() || get("seed").is_u64();
     let problem = match () {
+        () if !has_messages => "messages must be a list of objects, each with a role",
         () if !has_prompt => "prompt must be one text that is not empty",
         () if !has_stop => "stop must be a text or a list of texts",
         () if !has_bias => "logit_bias must have the number of a token and a number in each entry",
@@ -470,9 +474,19 @@ mod tests {
 
     #[test]
     fn requests_that_stop_the_program_do_not_go_to_it() {
-        let check = |path: &str, ask: Value| check(path, ask.as_object().unwrap()).map_err(|(_, text)| text);
         let (chat, text) = (TEXT_PATHS[0], TEXT_PATHS[1]);
+        let check = |path: &str, mut ask: Value| {
+            let ask = ask.as_object_mut().unwrap();
+            if path == chat {
+                ask.entry("messages").or_insert(json!([{"role": "user", "content": "a"}, {"role": "assistant"}]));
+            }
+            check(path, ask).map_err(|(_, text)| text)
+        };
         for (path, ask, reason) in [
+            (chat, json!({"messages": null}), "messages must be a list"),
+            (chat, json!({"messages": "a"}), "messages must be a list"),
+            (chat, json!({"messages": ["a"]}), "messages must be a list"),
+            (chat, json!({"messages": [{"content": "a"}]}), "messages must be a list"),
             (text, json!({}), "prompt must be one text"),
             (text, json!({"prompt": ""}), "prompt must be one text"),
             (text, json!({"prompt": ["a"]}), "prompt must be one text"),

@@ -161,6 +161,8 @@ def reply(model, name, body):
         return 413, problem(f"maximum context length exceeded: {error}")
     except KeyError as error:
         return 400, problem(f"the request has no {error}")
+    except AttributeError as error:
+        return 400, problem(f"a question does not have the form that this model needs: {error}")
     except (ValueError, TypeError, OSError) as error:
         return 400, problem(str(error))
     except Exception as error:  # one bad call must not stop the program

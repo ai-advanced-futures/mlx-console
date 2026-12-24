@@ -205,7 +205,7 @@ async fn requests_that_the_program_cannot_take_get_the_reason() {
     let mut link = world.start().await;
     link.choose(Inference, "org/writer").await;
     // The unit tests have the other requests of this kind.
-    let bad = [(CHAT, json!({"seed": -1}), 400), ("/v1/embeddings", json!({"input": "a"}), 404)];
+    let bad = [(CHAT, json!({"messages": "a"}), 400), ("/v1/embeddings", json!({"input": "a"}), 404)];
     for (path, ask, status) in bad {
         let (got, body) = world.post(Inference, path, ask).await;
         assert!(got == status && body["error"]["message"].is_string(), "{body}");
