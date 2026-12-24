@@ -6,13 +6,13 @@
 use crate::machine;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, exit};
 use std::ptr;
+use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
-
-const SIGNALS: [i32; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
 
 /// The time that a program has to stop, before it is stopped by force. A debug build does not wait as long.
 const GRACE: Duration = Duration::from_secs(if cfg!(debug_assertions) { 1 } else { 3 });
@@ -21,30 +21,22 @@ const GRACE: Duration = Duration::from_secs(if cfg!(debug_assertions) { 1 } else
 /// `server` ends. The caller must start this process as the head of its own group.
 pub fn run(server: i32, command: &[String]) -> ! {
     close_files();
-    // The queue is ready before the program starts, because the stop signal can come at any moment.
-    let queue = Queue::new();
-    for signal in SIGNALS {
-        queue.add(signal as usize, libc::EVFILT_SIGNAL, 0);
-        // SAFETY: to ignore a signal is always correct. The queue still sees it.
-        unsafe { libc::signal(signal, libc::SIG_IGN) };
+    // A stop signal can come at any moment, and this pipe keeps it. The signal filter of the queue needs
+    // `SIG_IGN`, and that deletes a signal that comes at the same moment.
+    let (stop, bell) = io::pipe().expect("cannot open a pipe");
+    BELL.store(bell.as_raw_fd(), Relaxed);
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: `ring` does only what is safe in a signal handler. The program does not get this handler.
+        unsafe { libc::signal(signal, ring as *const () as libc::sighandler_t) };
     }
-    let mut start = Command::new(&command[0]);
-    start.args(&command[1..]);
-    // SAFETY: `signal` is safe to call between fork and exec.
-    unsafe {
-        start.pre_exec(|| {
-            for signal in SIGNALS {
-                libc::signal(signal, libc::SIG_DFL);
-            }
-            Ok(())
-        })
-    };
-    let mut program = start.spawn().unwrap_or_else(|error| {
+    let mut program = Command::new(&command[0]).args(&command[1..]).spawn().unwrap_or_else(|error| {
         let _ = writeln!(io::stderr(), "Error: cannot start {}: {error}", command[0]);
         exit(127);
     });
     let pid = program.id() as i32;
 
+    let queue = Queue::new();
+    queue.add(stop.as_raw_fd() as usize, libc::EVFILT_READ, 0);
     let program_runs = queue.add(pid as usize, libc::EVFILT_PROC, libc::NOTE_EXIT);
     let server_runs = queue.add(server as usize, libc::EVFILT_PROC, libc::NOTE_EXIT);
     if program_runs && server_runs {
@@ -64,6 +56,14 @@ pub fn run(server: i32, command: &[String]) -> ! {
         Ok(status) => status.code().unwrap_or(128 + status.signal().unwrap_or(0)),
         Err(_) => 1,
     });
+}
+
+/// The pipe that gets one byte for each stop signal.
+static BELL: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn ring(_: i32) {
+    // SAFETY: `write` is safe in a signal handler. The pipe stays open until this process ends.
+    unsafe { libc::write(BELL.load(Relaxed), [0_u8].as_ptr().cast(), 1) };
 }
 
 /// Closes the files that this process has by accident. It gets a copy of a port that the server opens at the same
