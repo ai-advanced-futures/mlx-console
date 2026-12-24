@@ -4,6 +4,7 @@ version = "1.0.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Runs two MLX models on a Mac: one for decisions, one for text"
+license = "MIT"
 publish = false
 
 [dependencies]
