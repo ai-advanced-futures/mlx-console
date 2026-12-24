@@ -4,6 +4,7 @@
 //! (`kill -9`), nobody is left to stop the program, so this small process does it.
 
 use crate::machine;
+use std::fs;
 use std::io::{self, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, exit};
@@ -13,14 +14,18 @@ use std::time::{Duration, Instant};
 
 const SIGNALS: [i32; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
 
-/// The time that a program has to stop, before it is stopped by force.
-const GRACE: Duration = Duration::from_secs(3);
+/// The time that a program has to stop, before it is stopped by force. A debug build does not wait as long.
+const GRACE: Duration = Duration::from_secs(if cfg!(debug_assertions) { 1 } else { 3 });
 
 /// Runs the command until it ends, until a stop signal comes, or until the process
 /// `server` ends. The caller must start this process as the head of its own group.
 pub fn run(server: i32, command: &[String]) -> ! {
+    close_files();
+    // The queue is ready before the program starts, because the stop signal can come at any moment.
+    let queue = Queue::new();
     for signal in SIGNALS {
-        // SAFETY: to ignore a signal is always correct. The queue below still sees it.
+        queue.add(signal as usize, libc::EVFILT_SIGNAL, 0);
+        // SAFETY: to ignore a signal is always correct. The queue still sees it.
         unsafe { libc::signal(signal, libc::SIG_IGN) };
     }
     let mut start = Command::new(&command[0]);
@@ -40,11 +45,7 @@ pub fn run(server: i32, command: &[String]) -> ! {
     });
     let pid = program.id() as i32;
 
-    let queue = Queue::new();
     let program_runs = queue.add(pid as usize, libc::EVFILT_PROC, libc::NOTE_EXIT);
-    for signal in SIGNALS {
-        queue.add(signal as usize, libc::EVFILT_SIGNAL, 0);
-    }
     let server_runs = queue.add(server as usize, libc::EVFILT_PROC, libc::NOTE_EXIT);
     if program_runs && server_runs {
         // The first event is the end of the program, the end of the server, or a stop signal.
@@ -63,6 +64,18 @@ pub fn run(server: i32, command: &[String]) -> ! {
         Ok(status) => status.code().unwrap_or(128 + status.signal().unwrap_or(0)),
         Err(_) => 1,
     });
+}
+
+/// Closes the files that this process has by accident. It gets a copy of a port that the server opens at the same
+/// moment, and with that copy the port is in use until the model program ends.
+fn close_files() {
+    let names =
+        fs::read_dir("/dev/fd").into_iter().flatten().filter_map(|file| file.ok()?.file_name().into_string().ok());
+    let files: Vec<i32> = names.filter_map(|name| name.parse().ok()).collect();
+    for file in files.into_iter().filter(|file| *file > libc::STDERR_FILENO) {
+        // SAFETY: this process did not open a file until now, so no other code uses this one.
+        unsafe { libc::close(file) };
+    }
 }
 
 /// The other programs in the group of this process. The caller made this group only for them.

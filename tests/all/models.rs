@@ -5,6 +5,11 @@ use crate::stage::proto::{End, Order, State, Status};
 use crate::stage::{self, CHAT, DECIDE, World, http, question, talk, until};
 use serde_json::json;
 use std::fs;
+use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
+use std::time::{Duration, Instant};
+use tokio::time::sleep;
 
 #[tokio::test]
 async fn a_choice_stays_after_a_restart() {
@@ -80,6 +85,23 @@ async fn a_model_that_stops_by_itself_starts_again_three_times() {
 }
 
 #[tokio::test]
+async fn an_order_of_a_person_forgets_the_crashes_before_it() {
+    let mut world = World::new();
+    world.model("org/bad", "laya", 1000, json!({"crash_on": "boom"}));
+    world.model("org/good", "laya", 1000, json!({"crash_on": "boom"}));
+    let mut link = world.start().await;
+    link.choose(System1, "org/bad").await;
+    for crash in 1..=4 {
+        if crash == 4 {
+            link.choose(System1, "org/good").await;
+        }
+        assert_eq!(world.post(System1, DECIDE, question("boom")).await.0, 503);
+        link.wait("the end of the program", |state| state.system1.status != Status::Ready).await;
+        link.wait("a new start", |state| state.system1.status == Status::Ready).await;
+    }
+}
+
+#[tokio::test]
 async fn a_model_that_cannot_load_tells_the_reason() {
     let mut world = World::new();
     world.model("org/judge", "laya", 1000, json!({"fail": "ValueError: weights are missing"}));
@@ -95,6 +117,16 @@ async fn a_model_that_cannot_load_tells_the_reason() {
         link.wait(reason, |state| state.desk(role).status == Status::Failed(reason.into())).await;
     }
     until("no program runs", || world.programs().is_empty()).await;
+
+    // The files are correct now. A person starts the model, or chooses it one more time.
+    world.model("org/judge", "laya", 1000, json!({}));
+    link.order(Order::Start { role: System1 }).await;
+    link.wait("a start after the failure", |state| state.system1.status == Status::Ready).await;
+    let failed = |state: &State| matches!(state.inference.status, Status::Failed(_));
+    link.order(Order::Choose { role: Inference, model: Some("org/writer".into()) }).await;
+    link.wait("the failure", |state| state.inference.model.as_deref() == Some("org/writer") && failed(state)).await;
+    world.model("org/writer", "qwen3", 1000, json!({"speed": 1000}));
+    link.choose(Inference, "org/writer").await;
 }
 
 #[tokio::test]
@@ -168,8 +200,8 @@ async fn stop_start_and_restart_work() {
 #[tokio::test]
 async fn calls_wait_while_a_stubborn_model_makes_room_for_the_next_one() {
     let mut world = World::new();
-    world.model("org/old", "laya", 1000, json!({"is_stubborn": true, "decide_ms": 500}));
-    world.model("org/next", "laya", 1000, json!({"load_ms": 100}));
+    world.model("org/old", "laya", 1000, json!({"is_stubborn": true, "decide_ms": 200}));
+    world.model("org/next", "laya", 1000, json!({}));
     let mut link = world.start().await;
     link.choose(System1, "org/old").await;
     assert_eq!(world.programs().len(), 2, "the program and its child");
@@ -193,28 +225,29 @@ async fn calls_wait_while_a_stubborn_model_makes_room_for_the_next_one() {
 #[tokio::test]
 async fn a_new_model_starts_without_the_requests_of_the_old_one() {
     let mut world = World::new();
-    world.model("org/old", "qwen3", 1000, json!({"speed": 50}));
-    world.model("org/new", "qwen3", 1000, json!({"speed": 200, "load_ms": 1000}));
+    // A busy Mac can make a model slower, but not faster. So the new model is the slow one.
+    world.model("org/old", "qwen3", 1000, json!({"speed": 1500}));
+    world.model("org/new", "qwen3", 1000, json!({"speed": 50}));
     let mut link = world.start().await;
     link.choose(Inference, "org/old").await;
-    assert_eq!(world.post(Inference, CHAT, talk(false, 40)).await.0, 200);
-    let mut answer = http().post(world.url(Inference, CHAT)).body(talk(true, 3000).to_string()).send().await.unwrap();
+    assert_eq!(world.post(Inference, CHAT, talk(false, 1)).await.0, 200);
+    let mut answer = http().post(world.url(Inference, CHAT)).body(talk(true, 99_999).to_string()).send().await.unwrap();
     answer.chunk().await.unwrap();
-    let writes = |state: &State| state.inference.running.first().is_some_and(|call| call.tokens_out > 40);
+    let writes = |state: &State| state.inference.speed > 0.0 && !state.inference.running.is_empty();
     let old = link.wait("a text", writes).await.inference;
-    assert!(old.calls.len() == 1 && old.flow.len() > 3 && old.speed > 0.0, "{old:?}");
+    assert!(old.calls.len() == 1 && !old.flow.is_empty(), "{old:?}");
 
     link.order(Order::Choose { role: Inference, model: Some("org/new".into()) }).await;
     let new = link.wait("the change", |state| state.inference.model.as_deref() == Some("org/new")).await.inference;
     assert!(new.calls.is_empty() && new.running.is_empty() && new.flow.is_empty() && new.speed == 0.0, "{new:?}");
     // This request waits for the new model, so it is in the list.
-    assert_eq!(world.post(Inference, CHAT, talk(false, 200)).await.0, 200);
+    assert_eq!(world.post(Inference, CHAT, talk(false, 30)).await.0, 200);
     let new = link.wait("a call", |state| !state.inference.calls.is_empty()).await.inference;
     let calls: Vec<_> = new.calls.iter().map(|call| (call.tokens_out, &call.end)).collect();
-    assert_eq!(calls, [(200, &End::Done)]);
+    assert_eq!(calls, [(30, &End::Done)]);
     // The chart does not contain the old speed.
-    let mut speeds = new.flow.iter().filter(|speed| **speed > 0.0);
-    assert!(speeds.all(|speed| *speed > 70.0), "{:?}", new.flow);
+    let mut speeds = new.flow.iter().filter(|speed| **speed > 0.0).peekable();
+    assert!(speeds.peek().is_some() && speeds.all(|speed| *speed < 400.0), "{:?}", new.flow);
 }
 
 #[tokio::test]
@@ -261,7 +294,165 @@ async fn no_model_stays_when_the_server_is_killed() {
     link.choose(System1, "org/judge").await;
     link.choose(Inference, "org/writer").await;
     assert_eq!(world.programs().len(), 3, "two programs and one child");
-    // SAFETY: the process is the server of this test.
     stage::signal(world.server(), libc::SIGKILL);
     until("the model programs end", || world.programs().is_empty()).await;
+}
+
+/// A program that starts at the moment when the server opens a port gets a copy of this port.
+#[tokio::test]
+async fn a_program_does_not_keep_a_port_of_the_server_open() {
+    let (world, test) = (World::new(), std::process::id().to_string());
+    let port = TcpListener::bind("127.0.0.1:0").unwrap();
+    // SAFETY: this only changes that new programs get a copy.
+    unsafe { libc::fcntl(port.as_raw_fd(), libc::F_SETFD, 0) };
+    let mut guard = world.command(&["guard", &test, "/bin/sleep", "60"]).process_group(0).spawn().unwrap();
+    let address = port.local_addr().unwrap();
+    drop(port);
+    until("the port is closed", || TcpStream::connect(address).is_err()).await;
+    stage::signal(guard.id() as i32, libc::SIGTERM);
+    guard.wait().unwrap();
+}
+
+#[test]
+fn a_program_can_stop_in_its_first_moment() {
+    let world = World::new();
+    let test = std::process::id().to_string();
+    for wait in (0..10_000).step_by(100).map(Duration::from_micros) {
+        let mut guard = world.command(&["guard", &test, "/bin/sleep", "60"]).process_group(0).spawn().unwrap();
+        std::thread::sleep(wait);
+        stage::signal(guard.id() as i32, libc::SIGTERM);
+        let start = Instant::now();
+        while guard.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "a stop after {wait:?} has no effect");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Numbers that look random. The same start gives the same ones.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, count: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) as usize % count
+    }
+}
+
+/// Orders and failures at random moments. After the last order, the models must be as this order says.
+/// `STORM=7 cargo test models::random` runs round 7, with more kinds of trouble.
+#[tokio::test]
+async fn random_orders_end_as_the_last_one_says() {
+    let round = std::env::var("STORM").ok().map(|round| round.parse().unwrap());
+    let (round, is_wild) = (round.unwrap_or(1), round.is_some());
+    let mut dice = Dice(round);
+    let mut world = World::new();
+    for (name, load) in [("one", 0), ("two", 120)] {
+        // A stubborn program needs one second for each stop.
+        let is_stubborn = is_wild && name == "two";
+        let behavior = json!({"load_ms": load, "speed": 2000, "crash_on": "boom", "is_stubborn": is_stubborn});
+        world.model(&format!("org/judge-{name}"), "laya", 1000, behavior.clone());
+        world.model(&format!("org/writer-{name}"), "qwen3", 1000, behavior);
+    }
+    for (name, kind) in [("judge", "laya"), ("writer", "qwen3")] {
+        world.model(&format!("org/{name}-bad"), kind, 1000, json!({"fail": "ValueError: bad weights"}));
+    }
+    world.settings("[models.\"org/writer-one\"]\nargs = [\"--x0\"]");
+    let mut link = world.start().await;
+    let mut wishes: [(Option<String>, bool); 2] = [(None, true), (None, true)];
+    let (mut steps, mut edits, mut count) = (Vec::new(), 0, 0);
+    for _ in 0..12 {
+        let role = [System1, Inference][dice.roll(2)];
+        let kind = ["judge", "writer"][role as usize];
+        let (model, on) = &mut wishes[role as usize];
+        match dice.roll(10) {
+            0..5 => {
+                let name = ["one", "one", "two", "two", "bad", "none", "away"][dice.roll(7)];
+                *model = (name != "none").then(|| format!("org/{kind}-{name}"));
+                *on = true;
+                link.order(Order::Choose { role, model: model.clone() }).await;
+            }
+            5 => {
+                *on = false;
+                link.order(Order::Stop { role }).await;
+            }
+            6 => {
+                *on = true;
+                link.order(Order::Start { role }).await;
+            }
+            7 => {
+                *on = true;
+                link.order(Order::Restart { role }).await;
+            }
+            // A person changes the settings of one model.
+            _ if is_wild && dice.roll(4) == 0 => {
+                link.settle().await;
+                let (old, new) = (format!("--x{edits}"), format!("--x{}", edits + 1));
+                world.edit(&world.config().replace(&old, &new));
+                edits += 1;
+            }
+            // Someone stops a program or its guard by force, or a request does it.
+            8 => {
+                let programs = world.programs();
+                if !programs.is_empty() {
+                    let program = programs[dice.roll(programs.len())] as i32;
+                    // SAFETY: this call reads a number. It is -1 if the program ended.
+                    let guard = unsafe { libc::getpgid(program) };
+                    let target = if is_wild && dice.roll(2) == 0 { guard } else { program };
+                    // -1 and 0 are not one program: a signal to -1 goes to all programs of the user.
+                    if target > 1 {
+                        stage::signal(target, libc::SIGKILL);
+                    }
+                }
+            }
+            _ => {
+                let path = [DECIDE, CHAT][role as usize];
+                let mut ask = [question("boom"), talk(false, 1)][role as usize].clone();
+                ask["messages"] = json!("boom");
+                let send = http().post(world.url(role, path)).body(ask.to_string()).send();
+                let _ = tokio::time::timeout(Duration::from_millis(50), send).await;
+            }
+        }
+        steps.push(format!("{role:?} {:?}", wishes[role as usize]));
+        sleep(Duration::from_millis([0, 0, 5, 40, 150, 300][dice.roll(6)])).await;
+    }
+    // A person starts a model again after a failure.
+    for role in [System1, Inference] {
+        if wishes[role as usize].1 {
+            link.order(Order::Start { role }).await;
+        }
+    }
+    link.settle().await;
+    if is_wild {
+        // The server looks at the settings four times each second.
+        sleep(Duration::from_millis(600)).await;
+    }
+    let mut link = world.link().await;
+    link.reply().await;
+    for role in [System1, Inference] {
+        let (model, on) = wishes[role as usize].clone();
+        let name = model.as_deref().and_then(|model| model.rsplit('-').next());
+        let expected = match name {
+            None => Status::Empty,
+            _ if !on => Status::Stopped,
+            Some("bad") => Status::Failed("ValueError: bad weights".into()),
+            Some("away") => Status::Failed(format!("{} is not on this Mac", &model.as_deref().unwrap()[4..])),
+            _ => Status::Ready,
+        };
+        let what = format!("round {round}: {role:?} is {expected:?} with {model:?} after {steps:#?}");
+        link.wait(&what, |state| state.desk(role).model == model && state.desk(role).status == expected).await;
+        let (path, ask) = [(DECIDE, question("a")), (CHAT, talk(false, 1))][role as usize].clone();
+        let (status, answer) = world.post(role, path, ask).await;
+        assert_eq!(status, if expected == Status::Ready { 200 } else { 503 }, "{what} {answer}");
+        if expected == Status::Ready {
+            let log = world.log(role);
+            let last = log.lines().rfind(|line| line.starts_with("options: ")).unwrap();
+            let (model, args) = (model.unwrap().replace('/', "--"), format!("--x{edits}"));
+            assert!(last.contains(&model) && last.contains("--x") == model.ends_with("writer-one"), "{what} {last}");
+            assert!(!last.contains("--x") || last.contains(&args), "{what} {last}");
+            // A stubborn program has a child.
+            count += if is_wild && model.ends_with("two") { 2 } else { 1 };
+        }
+    }
+    until("each model has one program", || world.programs().len() == count).await;
 }

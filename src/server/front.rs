@@ -3,6 +3,7 @@
 use super::Server;
 use super::calls::Ticket;
 use super::life::{Ready, Target};
+use super::stream::{BUILT_IN_NAME, Form, News, Stream, replace};
 use crate::proto::{End, Role, Status, short_name};
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
@@ -27,8 +28,9 @@ const DECIDE: &str = "/v1/systemone";
 const LARGEST: usize = 64;
 /// The time that a request waits while the model starts.
 const START_TIME: Duration = Duration::from_secs(120);
-/// The name that `mlx_lm.server` gives to the model that it started with.
-const BUILT_IN_NAME: &str = "default_model";
+/// The time between two looks at a port that another program uses. The tests do not wait that long.
+const LOOK_AGAIN: Duration = Duration::from_millis(if cfg!(debug_assertions) { 300 } else { 3000 });
+const STOPPED: &str = "the model stopped during the answer";
 const TEXT_PATHS: [&str; 3] = ["/v1/chat/completions", "/v1/completions", "/chat/completions"];
 
 type Shared = (Arc<Server>, Role);
@@ -57,7 +59,7 @@ pub async fn listen(server: Arc<Server>, role: Role, host: IpAddr, port: u16) {
             }
             Err(problem) => {
                 server.board.change(|state| state.desk_mut(role).blocked.insert(port, problem));
-                sleep(Duration::from_secs(3)).await;
+                sleep(LOOK_AGAIN).await;
             }
         }
     }
@@ -131,8 +133,8 @@ async fn route(server: &Arc<Server>, role: Role, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
     match (&parts.method, path) {
-        (&Method::GET, "/health") => return health(server, role),
-        (&Method::GET, "/v1/models" | "/models") => return models(server, role),
+        (&Method::GET | &Method::HEAD, "/health") => return health(server, role),
+        (&Method::GET | &Method::HEAD, "/v1/models" | "/models") => return models(server, role),
         _ => {}
     }
     let other = match role {
@@ -207,7 +209,7 @@ async fn write(server: &Arc<Server>, parts: Head, body: Bytes) -> Response {
         Err(problem) => return finish(&mut ticket, Err(problem)),
     };
     if ready.built_in
-        && let Err((status, text)) = check(&parts, &ask)
+        && let Err((status, text)) = check(path(&parts), &ask)
     {
         return finish(&mut ticket, Err(problem(status, &text)));
     }
@@ -217,26 +219,9 @@ async fn write(server: &Arc<Server>, parts: Head, body: Bytes) -> Response {
     let name = ask.get("model").and_then(Value::as_str);
     let name = name.unwrap_or(served_name(Role::Inference, &ready.model)).to_string();
     let mut body = body;
-    let mut hide_usage = false;
-    let mut in_one_piece = false;
+    let mut form = Form::AsItIs;
     if ready.built_in {
-        ask.insert("model".into(), BUILT_IN_NAME.into());
-        // The program shows its progress only in a stream, and only a stream stops when the client leaves.
-        // So it always writes a stream, and this server puts the parts together. The exception is an
-        // answer with the probability of each word: the program gives this only in one piece.
-        let has_odds = ask.get("logprobs") == Some(&true.into()) || ask.get("top_logprobs").is_some();
-        in_one_piece = !has_odds && matches!(ask.get("stream"), None | Some(Value::Null | Value::Bool(false)));
-        if in_one_piece {
-            ask.insert("stream".into(), true.into());
-        }
-        if ask.get("stream") == Some(&Value::Bool(true)) {
-            let options = ask.entry("stream_options").or_insert(Value::Null);
-            if !options.is_object() {
-                *options = json!({});
-            }
-            hide_usage = options["include_usage"] != true;
-            options["include_usage"] = true.into();
-        }
+        form = prepare(&mut ask);
         body = serde_json::to_vec(&ask).unwrap_or_default().into();
     }
 
@@ -251,23 +236,15 @@ async fn write(server: &Arc<Server>, parts: Head, body: Bytes) -> Response {
         *response.body_mut() = Body::from(body.clone());
         return finish(&mut ticket, Ok((response, body)));
     }
-    let mut relay = Relay {
-        answer,
-        events: Events::default(),
-        ticket,
-        name,
-        hide_usage,
-        whole: ready.built_in,
-        parts: in_one_piece.then(Parts::default),
-        broken: false,
-    };
+    let in_one_piece = form == Form::OnePiece;
+    let mut relay = Relay { answer, stream: Stream::new(name, form), ticket, broken: false };
     if in_one_piece {
         while let Some(part) = relay.next().await {
             if let Err(text) = part {
                 return problem(StatusCode::BAD_GATEWAY, &text);
             }
         }
-        return json_answer(StatusCode::OK, relay.parts.unwrap_or_default().join(&relay.name));
+        return json_answer(StatusCode::OK, relay.stream.join());
     }
     let stream = futures_util::stream::unfold(relay, |mut relay| async { Some((relay.next().await?, relay)) });
     let mut response = Response::new(Body::from_stream(stream));
@@ -276,9 +253,29 @@ async fn write(server: &Arc<Server>, parts: Head, body: Bytes) -> Response {
     response
 }
 
+/// Makes the request for `mlx_lm.server`, and tells which answer the client wants.
+fn prepare(ask: &mut Map<String, Value>) -> Form {
+    ask.insert("model".into(), BUILT_IN_NAME.into());
+    // The program shows its progress only in a stream, and only a stream stops when the client leaves.
+    // So it always writes a stream, and this server puts the parts together. The exception is an
+    // answer with the probability of each word: the program gives this only in one piece.
+    let has_odds = ask.get("logprobs") == Some(&true.into()) || ask.get("top_logprobs").is_some();
+    let in_one_piece = ask.get("stream").is_none_or(|stream| [Value::Null, false.into(), 0.into()].contains(stream));
+    if in_one_piece && has_odds {
+        return Form::Events { usage: true };
+    }
+    ask.insert("stream".into(), true.into());
+    let options = ask.entry("stream_options").or_insert(Value::Null);
+    if !options.is_object() {
+        *options = json!({});
+    }
+    let usage = options["include_usage"] == true;
+    options["include_usage"] = true.into();
+    if in_one_piece { Form::OnePiece } else { Form::Events { usage } }
+}
+
 /// Refuses the requests that `mlx_lm.server` cannot answer. Some of them stop it for all other clients.
-fn check(parts: &Head, ask: &Map<String, Value>) -> Result<(), (StatusCode, String)> {
-    let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
+fn check(path: &str, ask: &Map<String, Value>) -> Result<(), (StatusCode, String)> {
     if !TEXT_PATHS.contains(&path) {
         let text = format!("there is no {path} here; use {} or {}", TEXT_PATHS[0], TEXT_PATHS[1]);
         return Err((StatusCode::NOT_FOUND, text));
@@ -315,8 +312,7 @@ fn finish(ticket: &mut Ticket, answer: Result<(Response, Bytes), Response>) -> R
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
     let status = response.status();
     if status.is_success() {
-        let count = |names: [&str; 2]| names.iter().find_map(|name| body["usage"][name].as_u64()).unwrap_or(0);
-        ticket.usage(count(["prompt_tokens", "input_tokens"]), count(["completion_tokens", "output_tokens"]));
+        ticket.hear(News::Usage(body["usage"].clone()));
         ticket.end(End::Done);
     } else {
         ticket.end(End::Failed(reason(&body).unwrap_or(status.to_string())));
@@ -327,203 +323,33 @@ fn finish(ticket: &mut Ticket, answer: Result<(Response, Bytes), Response>) -> R
 /// An answer that comes token by token.
 struct Relay {
     answer: reqwest::Response,
-    events: Events,
+    stream: Stream,
     ticket: Ticket,
-    name: String,
-    hide_usage: bool,
-    /// This is the built-in program: a complete answer ends with `[DONE]`.
-    whole: bool,
-    /// The parts of the answer, if the client wants it in one piece.
-    parts: Option<Parts>,
     broken: bool,
 }
 
 impl Relay {
     async fn next(&mut self) -> Option<Result<Bytes, String>> {
         while !self.broken {
-            let bytes = match self.answer.chunk().await {
-                Ok(Some(bytes)) => bytes,
-                end => {
-                    let rest = std::mem::take(&mut self.events.rest);
-                    if self.whole && !self.events.done || end.is_err() {
-                        self.broken = true;
-                        self.ticket.end(End::Failed("the model stopped during the answer".into()));
-                        return Some(Err("the model stopped during the answer".into()));
-                    }
-                    self.ticket.end(End::Done);
-                    return (self.whole && !rest.is_empty()).then(|| Ok(rest.into()));
-                }
-            };
-            let mut out = Vec::new();
-            for event in self.events.split(&bytes) {
-                if let Some(parts) = &mut self.parts {
-                    parts.add(&event.data);
-                }
-                if let Some(share) = event.progress() {
-                    self.ticket.read(share);
-                }
-                if event.is_token() {
-                    self.ticket.token();
-                }
-                if let Some(usage) = event.data["usage"].as_object() {
-                    let count = |name| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
-                    self.ticket.usage(count("prompt_tokens"), count("completion_tokens"));
-                    if self.hide_usage && event.data["choices"].as_array().is_some_and(Vec::is_empty) {
-                        continue;
+            match self.answer.chunk().await {
+                Ok(Some(bytes)) => {
+                    let out = self.stream.take(bytes, |news| self.ticket.hear(news));
+                    if !out.is_empty() {
+                        return Some(Ok(out));
                     }
                 }
-                if event.is_done() {
-                    // Some clients close the connection now, and that is correct.
+                Ok(None) if self.stream.is_complete() => {
                     self.ticket.end(End::Done);
+                    return None;
                 }
-                out.extend(replace(&event.raw, &self.name));
-            }
-            if !self.whole {
-                // The program of a user can have another form of stream. The client gets each byte at once.
-                return Some(Ok(bytes));
-            }
-            if !out.is_empty() {
-                return Some(Ok(out.into()));
+                _ => {
+                    self.broken = true;
+                    self.ticket.end(End::Failed(STOPPED.into()));
+                    return Some(Err(STOPPED.into()));
+                }
             }
         }
         None
-    }
-}
-
-/// Puts the parts of a stream together to the answer that `mlx_lm.server` gives without a stream.
-#[derive(Default)]
-struct Parts {
-    /// The first part has the fields that stay the same.
-    first: Value,
-    text: String,
-    reasoning: String,
-    tools: Vec<Value>,
-    finish: Value,
-    usage: Value,
-}
-
-impl Parts {
-    fn add(&mut self, part: &Value) {
-        if self.first.is_null() {
-            self.first = part.clone();
-        }
-        if part["usage"].is_object() {
-            self.usage = part["usage"].clone();
-        }
-        let choice = &part["choices"][0];
-        let delta = &choice["delta"];
-        let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
-        self.text += &(text(&choice["text"]) + &text(&delta["content"]));
-        self.reasoning += &text(&delta["reasoning"]);
-        self.tools.extend(delta["tool_calls"].as_array().into_iter().flatten().cloned());
-        if !choice["finish_reason"].is_null() {
-            self.finish = choice["finish_reason"].clone();
-        }
-    }
-
-    fn join(self, name: &str) -> Value {
-        let mut answer = self.first;
-        answer["model"] = name.into();
-        let mut choice = json!({"index": 0, "finish_reason": self.finish});
-        if answer["object"] == "chat.completion.chunk" {
-            answer["object"] = "chat.completion".into();
-            let text = Some(self.text).filter(|text| !text.is_empty());
-            let mut message = json!({"role": "assistant", "content": text});
-            if !self.reasoning.is_empty() {
-                message["reasoning"] = self.reasoning.into();
-            }
-            let mut tools = self.tools;
-            // The place in the list is a field of a stream only.
-            tools.iter_mut().filter_map(Value::as_object_mut).for_each(|tool| drop(tool.remove("index")));
-            if !tools.is_empty() {
-                message["tool_calls"] = tools.into();
-            }
-            choice["message"] = message;
-        } else {
-            choice["text"] = self.text.into();
-        }
-        answer["choices"] = json!([choice]);
-        answer["usage"] = self.usage;
-        answer
-    }
-}
-
-/// Cuts a stream of bytes into server-sent events.
-#[derive(Default)]
-pub struct Events {
-    rest: Vec<u8>,
-    done: bool,
-}
-
-pub struct Event {
-    raw: Vec<u8>,
-    data: Value,
-}
-
-impl Events {
-    pub fn split(&mut self, bytes: &[u8]) -> Vec<Event> {
-        self.rest.extend(bytes);
-        let mut events = Vec::new();
-        while let Some(end) = end_of_event(&self.rest) {
-            let raw: Vec<u8> = self.rest.drain(..end).collect();
-            let data = data(&raw).and_then(|data| serde_json::from_slice(data).ok());
-            let event = Event { raw, data: data.unwrap_or_default() };
-            self.done |= event.is_done();
-            events.push(event);
-        }
-        events
-    }
-}
-
-/// The place after the first empty line. A line can end with `\n` or with `\r\n`.
-fn end_of_event(bytes: &[u8]) -> Option<usize> {
-    let mut ends = bytes.iter().enumerate().filter(|(_, byte)| **byte == b'\n').map(|(at, _)| at);
-    let mut last = ends.next()?;
-    ends.find_map(|at| {
-        let is_empty = matches!(&bytes[last + 1..at], b"" | b"\r");
-        last = at;
-        is_empty.then_some(at + 1)
-    })
-}
-
-/// The data of an event, without the name of the field.
-fn data(event: &[u8]) -> Option<&[u8]> {
-    event.split(|byte| *byte == b'\n').find_map(|line| line.strip_prefix(b"data:")).map(<[u8]>::trim_ascii)
-}
-
-impl Event {
-    /// True if this event has text. `mlx_lm.server` sends one event for each token.
-    pub fn is_token(&self) -> bool {
-        self.data["choices"].as_array().into_iter().flatten().any(|choice| {
-            let delta = &choice["delta"];
-            [&choice["text"], &delta["content"], &delta["reasoning"], &delta["reasoning_content"], &delta["tool_calls"]]
-                .iter()
-                .any(|part| {
-                    part.as_str().is_some_and(|text| !text.is_empty())
-                        || part.as_array().is_some_and(|list| !list.is_empty())
-                })
-        })
-    }
-
-    fn is_done(&self) -> bool {
-        data(&self.raw) == Some(b"[DONE]")
-    }
-
-    /// How much of the prompt the model read, from `: keepalive 512/4096`.
-    fn progress(&self) -> Option<f32> {
-        let text = std::str::from_utf8(self.raw.strip_prefix(b": keepalive ")?).ok()?;
-        let (done, total) = text.trim().split_once('/')?;
-        Some(done.parse::<f32>().ok()? / total.parse::<f32>().ok()?.max(1.0))
-    }
-}
-
-/// Puts the name that the client used in place of the built-in name.
-fn replace(body: &[u8], name: &str) -> Vec<u8> {
-    let field = |name: &str| format!("\"model\": {}", Value::from(name));
-    let old = field(BUILT_IN_NAME);
-    match body.windows(old.len()).position(|part| part == old.as_bytes()) {
-        Some(at) => [&body[..at], field(name).as_bytes(), &body[at + old.len()..]].concat(),
-        None => body.to_vec(),
     }
 }
 
@@ -544,8 +370,12 @@ async fn target(server: &Arc<Server>, role: Role) -> Result<Ready, Response> {
     Err(problem(StatusCode::SERVICE_UNAVAILABLE, &text))
 }
 
+/// The address without the host, as the client wrote it.
+fn path(parts: &Head) -> &str {
+    parts.uri.path_and_query().map_or("/", |path| path.as_str())
+}
+
 async fn send(server: &Server, ready: &Ready, parts: &Head, body: Bytes) -> Result<reqwest::Response, Response> {
-    let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
     let mut headers = parts.headers.clone();
     for name in [
         header::HOST,
@@ -558,7 +388,7 @@ async fn send(server: &Server, ready: &Ready, parts: &Head, body: Bytes) -> Resu
     ] {
         headers.remove(name);
     }
-    let ask = server.http.request(parts.method.clone(), format!("{}{path}", ready.address));
+    let ask = server.http.request(parts.method.clone(), format!("{}{}", ready.address, path(parts)));
     let answer = ask.headers(headers).body(body).send().await;
     answer.map_err(|_| problem(StatusCode::SERVICE_UNAVAILABLE, "the model program gave no answer to this request"))
 }
@@ -568,8 +398,7 @@ async fn pass(answer: reqwest::Response) -> (Response, Bytes) {
     let status = answer.status();
     let kind = answer.headers().get(header::CONTENT_TYPE).cloned();
     let Ok(body) = answer.bytes().await else {
-        let text = "the model stopped during the answer";
-        return (problem(StatusCode::BAD_GATEWAY, text), Bytes::from(json!({"error": text}).to_string()));
+        return (problem(StatusCode::BAD_GATEWAY, STOPPED), Bytes::from(json!({"error": STOPPED}).to_string()));
     };
     let mut headers = HeaderMap::new();
     headers.extend(kind.map(|kind| (header::CONTENT_TYPE, kind)));
@@ -656,32 +485,53 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_is_cut_at_the_events_and_not_at_the_packets() {
-        let mut events = Events::default();
-        assert_eq!(events.split(b"data: {\"choices\": [{\"delta\": {\"content\": \"h").len(), 0);
-        let found = events.split(b"i\"}}]}\n\n: keepalive 512/2048\n\ndata: [DO");
-        assert_eq!(found.len(), 2);
-        assert!(found[0].is_token() && !found[1].is_token());
-        assert_eq!(found[1].progress(), Some(0.25));
-        assert!(!events.done);
-        assert!(events.split(b"NE]\n\n")[0].is_done() && events.done);
+    fn requests_that_stop_the_program_do_not_go_to_it() {
+        let check = |path: &str, ask: Value| check(path, ask.as_object().unwrap()).map_err(|(_, text)| text);
+        let (chat, text) = (TEXT_PATHS[0], TEXT_PATHS[1]);
+        for (path, ask, reason) in [
+            (text, json!({}), "prompt must be one text"),
+            (text, json!({"prompt": ""}), "prompt must be one text"),
+            (text, json!({"prompt": ["a"]}), "prompt must be one text"),
+            (chat, json!({"stop": [1]}), "stop must be a text"),
+            (chat, json!({"stop": 5}), "stop must be a text"),
+            (chat, json!({"stop": true}), "stop must be a text"),
+            (chat, json!({"logit_bias": {"9223372036854775808": 1}}), "logit_bias must have"),
+            (chat, json!({"logit_bias": {"5": null}}), "logit_bias must have"),
+            (chat, json!({"seed": -1}), "seed must be a whole number"),
+            (chat, json!({"seed": 1.5}), "seed must be a whole number"),
+            ("/v1/embeddings", json!({"input": "a"}), "there is no /v1/embeddings here"),
+        ] {
+            assert!(check(path, ask.clone()).is_err_and(|text| text.starts_with(reason)), "{path} {ask}");
+        }
+        for ask in [
+            json!({"stop": ["a", ""], "seed": 5}),
+            json!({"stop": null, "seed": null, "logit_bias": null}),
+            json!({"stop": "a", "logit_bias": {" 5 ": -100}}),
+        ] {
+            assert_eq!(check(chat, ask), Ok(()));
+        }
+        assert_eq!(check(text, json!({"prompt": "a"})), Ok(()));
     }
 
     #[test]
-    fn text_in_each_form_is_a_token() {
-        let token = |json: &str| Events::default().split(format!("data: {json}\n\n").as_bytes())[0].is_token();
-        assert!(token(r#"{"choices": [{"text": "a"}]}"#));
-        assert!(token(r#"{"choices": [{"delta": {"role": "assistant", "reasoning": "a"}}]}"#));
-        assert!(token(r#"{"choices": [{"delta": {"tool_calls": [{"id": 1}]}}]}"#));
-        assert!(!token(r#"{"choices": [{"delta": {"content": ""}, "finish_reason": "stop"}]}"#));
-        assert!(!token(r#"{"choices": [], "usage": {"prompt_tokens": 1}}"#));
-    }
-
-    #[test]
-    fn the_model_name_changes_only_in_its_own_field() {
-        let body = br#"{"id": 1, "model": "default_model", "text": "\"model\": \"default_model\""}"#;
-        let new = String::from_utf8(replace(body, "mine")).unwrap();
-        assert_eq!(new, r#"{"id": 1, "model": "mine", "text": "\"model\": \"default_model\""}"#);
+    fn the_program_always_writes_a_stream_with_its_numbers() {
+        let form = |mut ask: Value| {
+            let form = prepare(ask.as_object_mut().unwrap());
+            assert_eq!(ask["model"], BUILT_IN_NAME);
+            let is_stream = ask["stream"] == true && ask["stream_options"]["include_usage"] == true;
+            assert!(is_stream || ask["logprobs"] == true, "{ask}");
+            (form, ask)
+        };
+        for ask in [json!({}), json!({"stream": false}), json!({"stream": null}), json!({"stream": 0})] {
+            assert_eq!(form(ask).0, Form::OnePiece);
+        }
+        assert_eq!(form(json!({"stream": true})).0, Form::Events { usage: false });
+        assert_eq!(form(json!({"stream": true, "stream_options": 5})).0, Form::Events { usage: false });
+        let (wants, ask) = form(json!({"stream": true, "stream_options": {"include_usage": true, "more": 1}}));
+        assert_eq!((wants, &ask["stream_options"]["more"]), (Form::Events { usage: true }, &json!(1)));
+        // The program gives the probability of each word only in one piece.
+        let (_, ask) = form(json!({"model": "mine", "logprobs": true}));
+        assert_eq!(ask, json!({"model": BUILT_IN_NAME, "logprobs": true}));
     }
 
     #[test]

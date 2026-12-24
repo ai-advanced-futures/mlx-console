@@ -13,6 +13,7 @@ const FILE_SIZE: u64 = 5_000_000;
 /// An error that is older than this number of lines is not the reason for a stop.
 const LAST_WORDS: u64 = 30;
 
+#[derive(Default)]
 pub struct Log(Mutex<Inner>);
 
 #[derive(Default)]

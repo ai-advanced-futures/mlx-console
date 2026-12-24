@@ -4,13 +4,14 @@ mod calls;
 mod control;
 mod front;
 mod life;
+mod stream;
 
 use crate::config::{self, Config};
 use crate::download::Downloads;
 use crate::hub::Hub;
 use crate::library::Library;
 use crate::log::Log;
-use crate::proto::{Machine, Measured, Model, Order, Role, State};
+use crate::proto::{Desk, Machine, Measured, Model, Order, Role, State, Status};
 use crate::runtime::Launch;
 use crate::{machine, paths, say, warn};
 use anyhow::{Context, Result, bail};
@@ -97,6 +98,25 @@ impl Board {
     fn is_watched(&self) -> bool {
         self.changes.receiver_count() > 0
     }
+
+    /// A change by the task that runs `model`. If the screens show another model already, it has nothing to say.
+    fn show(&self, role: Role, model: Option<&str>, edit: impl FnOnce(&mut Desk)) {
+        self.change(|state| Some(state.desk_mut(role)).filter(|desk| desk.model.as_deref() == model).map(edit));
+    }
+}
+
+/// The screens show this model from now on.
+fn change_model(desk: &mut Desk, model: Option<String>) {
+    // This choice is newer than the one that waits for its download.
+    desk.next = None;
+    desk.model = model;
+    // The model before makes room for this one.
+    desk.status = Status::Stopping;
+    // The calls in the line wait for this model. All others belong to the one before.
+    desk.running.retain(|call| !call.started);
+    desk.calls.clear();
+    desk.flow.clear();
+    desk.speed = 0.0;
 }
 
 /// Runs the server until someone stops it.
@@ -174,13 +194,12 @@ impl Server {
             http: reqwest::Client::builder().no_proxy().pool_max_idle_per_host(0).build()?,
             end: Notify::new(),
         });
-        let seen = config::changed(&config::path());
         let (config, problem) = server.settings();
         server.apply(config, problem);
         server.downloads.restore(&server);
         let lives = Role::ALL.map(|role| tokio::spawn(life::run(server.clone(), role)));
         server.lives.lock().unwrap().extend(lives);
-        tokio::spawn(server.clone().clock(seen));
+        tokio::spawn(server.clone().clock());
         tokio::spawn(server.clone().find_remote());
         tokio::spawn(control::listen(server.clone(), listener));
         let watched = server.clone();
@@ -202,18 +221,19 @@ impl Server {
         &self.workers[role as usize]
     }
 
-    /// Four times each second: the speed of the models. Each second: a look at the settings.
-    async fn clock(self: Arc<Self>, mut seen: Option<std::time::SystemTime>) {
+    /// Four times each second: the speed of the models, and a look at the settings.
+    async fn clock(self: Arc<Self>) {
         let mut beat = interval(Duration::from_millis(250));
         beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut meter = calls::Meter::default();
+        // The first look reads the file again, because it can change while the server starts.
+        let mut seen = None;
         for quarter in (0..4).cycle() {
             beat.tick().await;
             meter.beat(&self);
-            if quarter > 0 {
-                continue;
+            if quarter == 0 {
+                self.save_values();
             }
-            self.save_values();
             let now = config::changed(&config::path());
             if now != seen && now.is_some() {
                 seen = now;
@@ -259,14 +279,7 @@ impl Server {
                 let desk = state.desk_mut(role);
                 desk.addresses = setup.ports.iter().map(|port| front::address(setup.host, *port)).collect();
                 if desk.model != model {
-                    // This choice is newer than the one that waits for its download.
-                    desk.next = None;
-                    desk.model = model.clone();
-                    // The calls in the line wait for this model. All others belong to the one before.
-                    desk.running.retain(|call| !call.started);
-                    desk.calls.clear();
-                    desk.flow.clear();
-                    desk.speed = 0.0;
+                    change_model(desk, model.clone());
                 }
             });
             self.wish(role, |wish| {
@@ -339,12 +352,20 @@ impl Server {
         let (mut config, problem) = self.settings();
         config.choose(role, model.clone());
         self.apply(config, problem);
-        // The model can be the one from before, and stopped.
-        self.wish(role, |wish| wish.on = true);
+        self.switch_on(role);
         match config::save_model(role, model.as_deref()) {
             Ok(text) => write(config::LAST, &text),
             Err(problem) => self.board.change(|state| state.problem = Some(format!("{problem:#}."))),
         }
+    }
+
+    /// Starts the model if it does not run.
+    fn switch_on(&self, role: Role) {
+        let failed = self.board.read(|state| matches!(state.desk(role).status, Status::Failed(_)));
+        self.wish(role, |wish| {
+            wish.on = true;
+            wish.turn += u64::from(failed);
+        });
     }
 
     fn order(self: &Arc<Self>, order: Order) {
@@ -367,7 +388,7 @@ impl Server {
                 self.do_not_wait_for(&model);
                 self.downloads.forget(self, &model);
             }
-            Order::Start { role } => self.wish(role, |wish| wish.on = true),
+            Order::Start { role } => self.switch_on(role),
             Order::Stop { role } => self.wish(role, |wish| wish.on = false),
             Order::Restart { role } => self.wish(role, |wish| {
                 wish.on = true;
@@ -512,5 +533,46 @@ pub fn write_json(name: &str, value: &impl serde::Serialize) {
 fn write(name: &str, text: &str) {
     if let Err(problem) = config::replace(&paths::state().join(name), text) {
         warn(&format!("{problem:#}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::Call;
+
+    #[test]
+    fn a_change_of_the_model_leaves_nothing_of_the_one_before() {
+        let call = |id, started| Call { id, started, ..Call::default() };
+        let mut desk = Desk {
+            model: Some("org/old".into()),
+            next: Some("org/other".into()),
+            status: Status::Ready,
+            memory: 5,
+            speed: 70.0,
+            flow: [70.0].into(),
+            running: vec![call(1, true), call(2, false)],
+            calls: [call(0, true)].into(),
+            ..Desk::default()
+        };
+        change_model(&mut desk, Some("org/new".into()));
+        // The old model still uses its memory, and the call in the line waits for the new model.
+        let model = Some("org/new".into());
+        let expected =
+            Desk { model, status: Status::Stopping, memory: 5, running: vec![call(2, false)], ..Desk::default() };
+        assert_eq!(desk, expected);
+    }
+
+    #[test]
+    fn a_task_cannot_change_the_desk_of_another_model() {
+        let board = Board { state: Mutex::default(), changes: watch::Sender::new(()), watcher: OnceLock::new() };
+        board.change(|state| state.system1.model = Some("org/new".into()));
+        let ready = |desk: &mut Desk| desk.status = Status::Ready;
+        for (model, status) in
+            [(None, Status::Empty), (Some("org/old"), Status::Empty), (Some("org/new"), Status::Ready)]
+        {
+            board.show(Role::System1, model, ready);
+            assert_eq!(board.read(|state| state.system1.status.clone()), status, "{model:?}");
+        }
     }
 }
