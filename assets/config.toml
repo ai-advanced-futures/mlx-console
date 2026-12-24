@@ -1,0 +1,78 @@
+# The settings of mlx-console. A change applies when you save this file.
+# To get a default value back, delete its line.
+
+# "auto" takes the colors from your terminal. "dark" and "light" are also built in.
+# Any other name is a file in the themes folder: "sea" uses themes/sea.toml.
+theme = "auto"
+
+# false: the app ignores the mouse, and your terminal can select text.
+mouse = true
+
+# false: nothing on the screen slides or grows.
+motion = true
+
+# The web pages that can call your models. An address without a port allows each
+# port. "*" lets all web pages call them.
+allowed_origins = ["http://localhost", "http://127.0.0.1"]
+
+
+# The model that makes decisions: POST /v1/systemone
+[system1]
+# The app writes your choice here. "" means no model.
+model = ""
+host = "127.0.0.1"
+# Each port gives the same model.
+ports = [8001, 8002]
+args = []
+
+
+# The model that writes text: POST /v1/chat/completions
+[inference]
+model = ""
+host = "127.0.0.1"
+ports = [8003]
+# Options for mlx_lm.server.
+args = ["--max-tokens", "16384", "--chat-template-args", '{"enable_thinking":true}']
+
+# To run your own server program in place of the built-in one, add this line to
+# [system1] or [inference]. {model} is the model folder, and {port} is the port that
+# the program must open. The app shows "ready" when the program answers GET /health.
+# The app does not add the args above to it.
+# command = ["~/bin/my-server", "--model", "{model}", "--port", "{port}"]
+
+
+# Settings for one model. Its args come after the args above. The revision is a
+# branch, a tag, or a commit on Hugging Face.
+# [models."mlx-community/Qwen3.6-35B-A3B-8bit"]
+# args = ["--max-tokens", "32768"]
+# revision = "e06a74e6236a60c8367e1a3214e83d8b61b637b0"
+
+
+[library]
+# The app finds the models in the Hugging Face cache. Add other model folders here.
+folders = []
+# The memory that must stay free for your other apps. The model list uses this
+# number to tell you if a model fits.
+keep_free_gb = 8
+
+
+[runtime]
+# The app installs its own Python packages. To use your own, give the path of a
+# Python program that has mlx-lm and mlx-vlm.
+python = ""
+
+
+# One key or a list of keys, such as "x", "X", "ctrl+x", "enter", or "f5". An action
+# with [] has no key. You cannot use the keys that move or edit: esc, up, down, home,
+# end, pageup, pagedown, backspace, and delete.
+[keys]
+choose = "enter"
+switch = ["tab", "left", "right"]
+stop = "s"
+restart = "r"
+log = "l"
+copy = "c"
+settings = "e"
+help = "?"
+close = ["q", "ctrl+c"]
+stop_all = "Q"

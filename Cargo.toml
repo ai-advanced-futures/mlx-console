@@ -1,0 +1,44 @@
+[package]
+name = "mlx-console"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Runs two MLX models on a Mac: one for decisions, one for text"
+publish = false
+
+[dependencies]
+anyhow = "1"
+aws-lc-rs = { version = "1", default-features = false }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+crossterm = { version = "0.29", features = ["event-stream", "osc52"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+libc = "0.2"
+macmon = { version = "0.12", default-features = false }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "1"
+toml_edit = "0.25"
+unicode-width = "0.2"
+
+[dependencies.reqwest]
+version = "0.13"
+default-features = false
+features = ["rustls", "stream"]
+
+[dependencies.tokio]
+version = "1"
+features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"]
+
+[dev-dependencies]
+ab_glyph = "0.2"
+png = "0.18"
+portable-pty = "0.9"
+sha1 = "0.10"
+sha2 = "0.10"
+tempfile = "3"
+vt100 = "0.18"
+
+[profile.release]
+lto = "thin"
+strip = true

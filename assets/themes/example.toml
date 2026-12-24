@@ -1,0 +1,19 @@
+# A theme for mlx-console. To use it, write  theme = "example"  in config.toml.
+# The screen changes when you save this file. Each line is optional. Without a line,
+# that color has its default value.
+
+# The two models.
+system1 = "#46a8d8"
+inference = "#d9872c"
+
+# Problems.
+warning = "#e3c54b"
+error = "#f0616d"
+
+# Text, from strong to weak.
+text = "#dcdcdc"
+muted = "#909295"
+faint = "#454a50"
+
+# The color behind all. Without this line, the background of your terminal stays.
+background = "#15191f"

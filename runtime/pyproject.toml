@@ -1,0 +1,17 @@
+# The Python packages that run the models. mlx-console installs them in
+# ~/.local/share/mlx-console/runtime. After a change here, run:
+#   uv lock && uv sync && .venv/bin/python supported.py
+[project]
+name = "mlx-console-runtime"
+version = "1"
+requires-python = "==3.12.*"
+dependencies = [
+    "mlx==0.32.5",
+    "mlx-lm==0.32.2",
+    "mlx-vlm==0.8.4",
+    "tiktoken>=0.12",
+    "transformers==5.27.1",
+]
+
+[tool.uv]
+package = false
