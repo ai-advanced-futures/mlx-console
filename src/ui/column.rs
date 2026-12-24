@@ -4,6 +4,7 @@ use super::paint::{Paint, wrap, wrap_in};
 use super::theme::Rgb;
 use super::{Action, words};
 use crate::config::KeyMap;
+use crate::log::clock;
 use crate::proto::{Call, Desk, Download, End, Role, State, Status, short_name};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -646,10 +647,6 @@ fn usual(desk: &Desk) -> u64 {
     let mut times: Vec<u64> = desk.calls.iter().filter(|call| call.end == End::Done).map(|call| call.took).collect();
     times.sort_unstable();
     times.get(times.len() / 2).copied().unwrap_or(0)
-}
-
-fn clock(at: u64) -> String {
-    crate::log::clock(at / 1000)
 }
 
 /// The area without its first rows.

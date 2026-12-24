@@ -267,8 +267,7 @@ pub struct Link {
 
 impl Link {
     pub async fn order(&mut self, order: Order) {
-        let line = serde_json::to_string(&order).unwrap() + "\n";
-        self.orders.write_all(line.as_bytes()).await.unwrap();
+        self.orders.write_all(&proto::line(&order)).await.unwrap();
     }
 
     pub async fn reply(&mut self) -> Option<Reply> {

@@ -2,6 +2,7 @@
 
 use crate::stage::proto::Role::{Inference, System1};
 use crate::stage::proto::{End, Order, State, Status};
+use crate::stage::scenes::Dice;
 use crate::stage::{self, CHAT, DECIDE, World, http, question, talk, until};
 use serde_json::json;
 use std::fs;
@@ -326,16 +327,6 @@ fn a_program_can_stop_in_its_first_moment() {
             assert!(start.elapsed() < Duration::from_secs(10), "a stop after {wait:?} has no effect");
             std::thread::sleep(Duration::from_millis(1));
         }
-    }
-}
-
-/// Numbers that look random. The same start gives the same ones.
-struct Dice(u64);
-
-impl Dice {
-    fn roll(&mut self, count: usize) -> usize {
-        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-        (self.0 >> 33) as usize % count
     }
 }
 

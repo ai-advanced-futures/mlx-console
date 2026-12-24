@@ -1,5 +1,6 @@
 //! Random sessions, to find what no other test thinks of.
 
+use super::pages::scenes::Dice;
 use super::pages::{Page, check, key};
 use super::*;
 use crate::keys::Keys;
@@ -19,15 +20,7 @@ const NAMES: [&str; 8] = [
     "local",
 ];
 
-/// Numbers that look random. Each run has the same ones.
-struct Dice(u64);
-
 impl Dice {
-    fn roll(&mut self, count: usize) -> usize {
-        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-        (self.0 >> 33) as usize % count
-    }
-
     fn pick<T: Clone>(&mut self, list: &[T]) -> T {
         list[self.roll(list.len())].clone()
     }
@@ -92,15 +85,13 @@ impl Dice {
             match self.roll(4) {
                 0 => state.models.push(Model { id, role, size, own_program, measured: Measured::default() }),
                 1 => state.downloads.push(Download {
-                    model: id,
-                    role,
                     size,
-                    own_program,
                     total: size,
                     done: size / 3,
                     rate: 84e6,
                     stopped: self.roll(2) == 0,
                     problem: self.pick(&[None, Some(PROBLEM.into())]),
+                    ..Download::new(&id, role)
                 }),
                 _ => {}
             }

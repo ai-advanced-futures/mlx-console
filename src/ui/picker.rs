@@ -481,17 +481,7 @@ mod tests {
     }
 
     fn download(id: &str, stopped: bool) -> Download {
-        Download {
-            model: id.into(),
-            role: ROLE,
-            size: 1,
-            own_program: false,
-            total: 10,
-            done: 5,
-            rate: 0.0,
-            stopped,
-            problem: None,
-        }
+        Download { size: 1, total: 10, done: 5, stopped, ..Download::new(id, ROLE) }
     }
 
     impl Picker {

@@ -194,8 +194,7 @@ impl Server {
             http: reqwest::Client::builder().no_proxy().pool_max_idle_per_host(0).build()?,
             end: Notify::new(),
         });
-        let (config, problem) = server.settings();
-        server.apply(config, problem);
+        server.scan();
         server.downloads.restore(&server);
         let lives = Role::ALL.map(|role| tokio::spawn(life::run(server.clone(), role)));
         server.lives.lock().unwrap().extend(lives);

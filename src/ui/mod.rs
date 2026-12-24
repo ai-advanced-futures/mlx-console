@@ -18,7 +18,7 @@ mod words;
 use crate::client::Client;
 use crate::config::{self, Config};
 use crate::keys::has_alt;
-use crate::proto::{Order, Reply, Role, State, short_name};
+use crate::proto::{Order, Reply, Role, State, now, short_name};
 use anyhow::Result;
 use column::{Column, Look};
 use crossterm::clipboard::CopyToClipboard;
@@ -37,7 +37,7 @@ use std::future::poll_fn;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::task::Poll;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 use terminal::{Codes, Terminal};
 use theme::{Depth, Rgb, Theme};
 use tokio::signal::unix::{SignalKind, signal};
@@ -617,17 +617,9 @@ impl App {
         let footer = Rect { y: area.bottom() - 1, height: 1, ..area };
         area.height -= 1 + roomy as u16;
         self.message.take_if(|(_, start)| start.elapsed() > MESSAGE);
-        match &self.message {
-            _ if self.ends => {
-                paint.text(
-                    footer.x,
-                    footer.y,
-                    footer.width,
-                    "The models stop, then this screen closes",
-                    theme.normal(),
-                );
-            }
-            Some((text, _)) => {
+        let end = self.ends.then_some("The models stop, then this screen closes");
+        match end.or(self.message.as_ref().map(|(text, _)| text.as_str())) {
+            Some(text) => {
                 paint.text(footer.x, footer.y, footer.width, text, theme.normal());
             }
             None => draw_hints(&mut paint, footer, &hints),
@@ -637,7 +629,7 @@ impl App {
             help::draw(&mut paint, area, &config.keys, config.mouse, first);
             return theme.finish(paint.buffer);
         }
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        let now = now();
         for (role, area) in Role::ALL.into_iter().zip(places(area, *focus)) {
             if area.height == 0 {
                 continue;

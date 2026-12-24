@@ -2,14 +2,13 @@
 
 use super::Server;
 use crate::paths;
-use crate::proto::{Order, Reply, Role};
+use crate::proto::{Order, Reply, Role, line};
 use anyhow::{Context, Result};
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
@@ -48,7 +47,7 @@ async fn screen(server: Arc<Server>, stream: UnixStream) {
     let (found, mut results) = mpsc::unbounded_channel();
     let mut searches: [Option<AbortHandle>; 2] = [None, None];
     let mut log: Option<(Role, u64)> = None;
-    let mut last = String::new();
+    let mut last = Vec::new();
     tokio::spawn(server.clone().find_remote());
     changes.mark_changed();
 
@@ -76,7 +75,7 @@ async fn screen(server: Arc<Server>, stream: UnixStream) {
                     }
                 }
                 Some(result) = results.recv() => {
-                    send(&mut screen, &result).await?;
+                    screen.write_all(&line(&result)).await?;
                     continue;
                 }
                 _ = beat.tick() => {}
@@ -84,10 +83,9 @@ async fn screen(server: Arc<Server>, stream: UnixStream) {
             if changes.has_changed().unwrap_or(false) {
                 changes.mark_unchanged();
                 let state = server.board.read(|state| Reply::State(Box::new(state.clone())));
-                let state = serde_json::to_string(&state).unwrap_or_default();
+                let state = line(&state);
                 if state != last {
-                    screen.write_all(state.as_bytes()).await?;
-                    screen.write_all(b"\n").await?;
+                    screen.write_all(&state).await?;
                     last = state;
                 }
             }
@@ -96,17 +94,11 @@ async fn screen(server: Arc<Server>, stream: UnixStream) {
                 if !lines.is_empty() || *seen == 0 {
                     let reply = Reply::Log { role: *role, fresh: *seen == 0, lines };
                     *seen = count.max(1);
-                    send(&mut screen, &reply).await?;
+                    screen.write_all(&line(&reply)).await?;
                 }
             }
         }
     };
     let _ = work.await;
     searches.iter().flatten().for_each(AbortHandle::abort);
-}
-
-async fn send(screen: &mut OwnedWriteHalf, reply: &Reply) -> std::io::Result<()> {
-    let mut line = serde_json::to_vec(reply)?;
-    line.push(b'\n');
-    screen.write_all(&line).await
 }

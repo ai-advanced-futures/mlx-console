@@ -9,7 +9,7 @@ use ratatui::style::Color;
 use unicode_width::UnicodeWidthStr;
 
 #[path = "../../tests/all/stage/scenes.rs"]
-mod scenes;
+pub mod scenes;
 
 const SCENES: [&str; 6] = ["empty", "ready", "busy", "loading", "failed", "trouble"];
 

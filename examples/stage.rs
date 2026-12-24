@@ -20,6 +20,7 @@ async fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let size = |text: &str| text.split_once('x').map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap())).unwrap();
     let point = |text: &str| text.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap())).unwrap();
+    let role = |text: &str| if text == "system1" { Role::System1 } else { Role::Inference };
     let (width, height): (u16, u16) = size(&words[0]);
     let mut world = World::new();
     let mut env = vec![("TERM", "xterm-256color"), ("COLORTERM", "truecolor")];
@@ -53,13 +54,13 @@ async fn main() {
             }
             "scene" => puppet.as_ref().unwrap().show(&scenes::scene(value)),
             "found" => {
-                let role = if value == "system1" { Role::System1 } else { Role::Inference };
-                let reply = Reply::Found { role, text: String::new(), models: scenes::found(role), problem: None };
+                let (role, text) = (role(value), String::new());
+                let reply = Reply::Found { role, text, models: scenes::found(role), problem: None };
                 puppet.as_ref().unwrap().reply(&reply);
             }
             "log" => {
-                let role = if value == "system1" { Role::System1 } else { Role::Inference };
-                puppet.as_ref().unwrap().reply(&Reply::Log { role, fresh: true, lines: scenes::log() });
+                let reply = Reply::Log { role: role(value), fresh: true, lines: scenes::log() };
+                puppet.as_ref().unwrap().reply(&reply);
             }
             "text" => println!("{}", screen.text()),
             "shot" => {

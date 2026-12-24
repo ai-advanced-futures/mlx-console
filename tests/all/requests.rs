@@ -2,6 +2,7 @@
 
 use crate::stage::proto::Role::{Inference, System1};
 use crate::stage::proto::{End, Order, Role, Status};
+use crate::stage::scenes::Dice;
 use crate::stage::{CHAT, DECIDE, World, http, question, talk, until};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
@@ -283,16 +284,6 @@ async fn only_allowed_web_pages_can_call_a_model() {
         .unwrap();
     assert_eq!(first.status(), 204);
     assert_eq!(first.headers()["access-control-allow-headers"], "authorization, content-type");
-}
-
-/// Numbers that look random. Each run has the same ones.
-struct Dice(u64);
-
-impl Dice {
-    fn roll(&mut self, count: usize) -> usize {
-        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-        (self.0 >> 33) as usize % count
-    }
 }
 
 /// One answer at the start of these bytes: the status, the body, and the length. `None` if it is not complete.

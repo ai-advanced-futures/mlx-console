@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::serve::ListenerExt;
 use serde::Deserialize;
-use serde::de::IgnoredAny;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -108,7 +108,7 @@ async fn answer(State((server, role)): State<Shared>, request: Request) -> Respo
     }
     let mut response = match request.method() {
         &Method::OPTIONS => StatusCode::NO_CONTENT.into_response(),
-        _ => route(&server, role, request).await,
+        _ => route(&server, role, request).await.unwrap_or_else(|problem| problem),
     };
     if let Some(origin) = origin {
         let headers = response.headers_mut();
@@ -129,12 +129,13 @@ fn allows(allowed: &[String], origin: &HeaderValue) -> bool {
     })
 }
 
-async fn route(server: &Arc<Server>, role: Role, request: Request) -> Response {
+/// Answers a request. The error is an answer, too: it tells the problem.
+async fn route(server: &Arc<Server>, role: Role, request: Request) -> Result<Response, Response> {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
     match (&parts.method, path) {
-        (&Method::GET | &Method::HEAD, "/health") => return health(server, role),
-        (&Method::GET | &Method::HEAD, "/v1/models" | "/models") => return models(server, role),
+        (&Method::GET | &Method::HEAD, "/health") => return Ok(health(server, role)),
+        (&Method::GET | &Method::HEAD, "/v1/models" | "/models") => return Ok(models(server, role)),
         _ => {}
     }
     let other = match role {
@@ -145,35 +146,35 @@ async fn route(server: &Arc<Server>, role: Role, request: Request) -> Response {
         let to = server.board.read(|state| state.desk(role.other()).open_addresses().next().cloned());
         let to = to.unwrap_or_default();
         let text = format!("this port has the {} model; send this request to {to}{path}", role.title());
-        return problem(StatusCode::NOT_FOUND, &text);
+        return Err(problem(StatusCode::NOT_FOUND, &text));
     }
     let Ok(body) = to_bytes(body, LARGEST << 20).await else {
-        return problem(StatusCode::PAYLOAD_TOO_LARGE, &format!("the request is larger than {LARGEST} MB"));
+        return Err(problem(StatusCode::PAYLOAD_TOO_LARGE, &format!("the request is larger than {LARGEST} MB")));
     };
     match (&parts.method, role) {
         (&Method::POST, Role::System1) => decide(server, parts, body).await,
         (&Method::POST, Role::Inference) => write(server, parts, body).await,
-        _ => match target(server, role).await {
-            Ok(ready) => match send(server, &ready, &parts, body).await {
-                Ok(answer) => pass(answer).await.0,
-                Err(problem) => problem,
-            },
-            Err(problem) => problem,
-        },
+        _ => {
+            let ready = target(server, role).await?;
+            Ok(pass(send(server, &ready, &parts, body).await?).await.0)
+        }
     }
 }
 
+/// The JSON of a request.
+fn read<T: DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
+    let wrong = |error| problem(StatusCode::BAD_REQUEST, &format!("the request is not correct JSON: {error}"));
+    serde_json::from_slice(body).map_err(wrong)
+}
+
 /// Sends the questions to the System 1 model, one call at a time.
-async fn decide(server: &Arc<Server>, parts: Head, body: Bytes) -> Response {
+async fn decide(server: &Arc<Server>, parts: Head, body: Bytes) -> Result<Response, Response> {
     #[derive(Deserialize)]
     struct Ask {
         #[serde(default)]
         questions: BTreeMap<String, IgnoredAny>,
     }
-    let ask: Ask = match serde_json::from_slice(&body) {
-        Ok(ask) => ask,
-        Err(error) => return problem(StatusCode::BAD_REQUEST, &format!("the request is not correct JSON: {error}")),
-    };
+    let ask: Ask = read(&body)?;
     let mut ticket = Ticket::new(server, Role::System1, ask.questions.len());
     let line = server.worker(Role::System1).turn.clone();
     let answer = async {
@@ -184,12 +185,8 @@ async fn decide(server: &Arc<Server>, parts: Head, body: Bytes) -> Response {
         // The program works until the answer is complete, also when the client leaves. The next call waits for that.
         let shared = server.clone();
         let work = tokio::spawn(async move {
-            let answer = match send(&shared, &ready, &parts, body).await {
-                Ok(answer) => Ok(pass(answer).await),
-                Err(problem) => Err(problem),
-            };
-            drop(turn);
-            answer
+            let _turn = turn;
+            Ok(pass(send(&shared, &ready, &parts, body).await?).await)
         });
         work.await.unwrap_or_else(|_| Err(problem(StatusCode::INTERNAL_SERVER_ERROR, "the call stopped")))
     };
@@ -198,20 +195,12 @@ async fn decide(server: &Arc<Server>, parts: Head, body: Bytes) -> Response {
 }
 
 /// Sends a request to the inference model.
-async fn write(server: &Arc<Server>, parts: Head, body: Bytes) -> Response {
-    let mut ask: Map<String, Value> = match serde_json::from_slice(&body) {
-        Ok(ask) => ask,
-        Err(error) => return problem(StatusCode::BAD_REQUEST, &format!("the request is not correct JSON: {error}")),
-    };
+async fn write(server: &Arc<Server>, parts: Head, body: Bytes) -> Result<Response, Response> {
+    let mut ask: Map<String, Value> = read(&body)?;
     let mut ticket = Ticket::new(server, Role::Inference, 0);
-    let ready = match target(server, Role::Inference).await {
-        Ok(ready) => ready,
-        Err(problem) => return finish(&mut ticket, Err(problem)),
-    };
-    if ready.built_in
-        && let Err((status, text)) = check(path(&parts), &ask)
-    {
-        return finish(&mut ticket, Err(problem(status, &text)));
+    let ready = target(server, Role::Inference).await.map_err(|problem| fail(&mut ticket, problem))?;
+    if ready.built_in {
+        check(path(&parts), &ask).map_err(|(status, text)| fail(&mut ticket, problem(status, &text)))?;
     }
     ticket.start(&ready.model);
 
@@ -225,10 +214,7 @@ async fn write(server: &Arc<Server>, parts: Head, body: Bytes) -> Response {
         body = serde_json::to_vec(&ask).unwrap_or_default().into();
     }
 
-    let answer = match send(server, &ready, &parts, body).await {
-        Ok(answer) => answer,
-        Err(problem) => return finish(&mut ticket, Err(problem)),
-    };
+    let answer = send(server, &ready, &parts, body).await.map_err(|problem| fail(&mut ticket, problem))?;
     let kind = answer.headers().get(header::CONTENT_TYPE).cloned();
     if !kind.as_ref().is_some_and(|kind| kind.as_bytes().starts_with(b"text/event-stream")) {
         let (mut response, body) = pass(answer).await;
@@ -240,17 +226,15 @@ async fn write(server: &Arc<Server>, parts: Head, body: Bytes) -> Response {
     let mut relay = Relay { answer, stream: Stream::new(name, form), ticket, broken: false };
     if in_one_piece {
         while let Some(part) = relay.next().await {
-            if let Err(text) = part {
-                return problem(StatusCode::BAD_GATEWAY, &text);
-            }
+            part.map_err(|text| problem(StatusCode::BAD_GATEWAY, &text))?;
         }
-        return json_answer(StatusCode::OK, relay.stream.join());
+        return Ok(json_answer(StatusCode::OK, relay.stream.join()));
     }
     let stream = futures_util::stream::unfold(relay, |mut relay| async { Some((relay.next().await?, relay)) });
     let mut response = Response::new(Body::from_stream(stream));
     response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
     response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    response
+    Ok(response)
 }
 
 /// Makes the request for `mlx_lm.server`, and tells which answer the client wants.
@@ -299,16 +283,16 @@ fn check(path: &str, ask: &Map<String, Value>) -> Result<(), (StatusCode, String
     Err((StatusCode::BAD_REQUEST, problem.into()))
 }
 
+/// Ends the record of a call that the model program did not answer.
+fn fail(ticket: &mut Ticket, problem: Response) -> Response {
+    let reason = problem.extensions().get::<Reason>().map(|reason| reason.0.clone());
+    ticket.end(End::Failed(reason.unwrap_or_default()));
+    problem
+}
+
 /// Ends the record of a call that has its complete answer.
-fn finish(ticket: &mut Ticket, answer: Result<(Response, Bytes), Response>) -> Response {
-    let (response, body) = match answer {
-        Ok(answer) => answer,
-        Err(problem) => {
-            let reason = problem.extensions().get::<Reason>().map(|reason| reason.0.clone());
-            ticket.end(End::Failed(reason.unwrap_or_default()));
-            return problem;
-        }
-    };
+fn finish(ticket: &mut Ticket, answer: Result<(Response, Bytes), Response>) -> Result<Response, Response> {
+    let (response, body) = answer.map_err(|problem| fail(ticket, problem))?;
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
     let status = response.status();
     if status.is_success() {
@@ -317,7 +301,7 @@ fn finish(ticket: &mut Ticket, answer: Result<(Response, Bytes), Response>) -> R
     } else {
         ticket.end(End::Failed(reason(&body).unwrap_or(status.to_string())));
     }
-    response
+    Ok(response)
 }
 
 /// An answer that comes token by token.

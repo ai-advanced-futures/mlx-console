@@ -1,6 +1,6 @@
 //! The screen: the real program in a test terminal. Most tests use a server that the test controls.
 
-use crate::stage::proto::{Call, End, Order, Reply, Role, State, Status};
+use crate::stage::proto::{Call, End, Order, Reply, Role, State, Status, now};
 use crate::stage::puppet::Puppet;
 use crate::stage::screen::{DARK, SILENT, Screen};
 use crate::stage::{self, World, scenes, until};
@@ -111,7 +111,7 @@ async fn the_list_shows_what_fits_and_the_place_in_the_memory() {
 #[tokio::test]
 async fn a_refused_request_does_not_look_like_a_waiting_one() {
     let mut state = scenes::ready();
-    let call = |id, end| Call { id, at: scenes::now(), questions: 1, end, ..Call::default() };
+    let call = |id, end| Call { id, at: now(), questions: 1, end, ..Call::default() };
     state.system1.calls = (1..4).map(|id| call(id, End::Failed("the state is empty".into()))).collect();
     let (_world, puppet, screen) = open(&state, 160, 45).await;
     screen.wait("the state is empty").await;

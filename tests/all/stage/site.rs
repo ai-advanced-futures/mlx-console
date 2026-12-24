@@ -276,7 +276,7 @@ async fn file(
 }
 
 /// A number that looks random, and is always the same for the same input.
-pub fn random(number: u64) -> u64 {
+fn random(number: u64) -> u64 {
     let mut mix = number.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     mix = (mix ^ (mix >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     mix = (mix ^ (mix >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);

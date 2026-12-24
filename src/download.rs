@@ -92,17 +92,7 @@ impl Downloads {
         }
         server.board.change(|state| match state.downloads.iter_mut().find(|download| download.model == model) {
             Some(download) => (download.stopped, download.problem) = (false, None),
-            None => state.downloads.push(Download {
-                model: model.clone(),
-                role,
-                size: 0,
-                own_program: false,
-                total: 0,
-                done: 0,
-                rate: 0.0,
-                stopped: false,
-                problem: None,
-            }),
+            None => state.downloads.push(Download::new(&model, role)),
         });
         let server = server.clone();
         let task = tokio::spawn(async move {
@@ -358,7 +348,7 @@ async fn fetch_file(hub: &Hub, source: &Source, file: &RemoteFile, path: &Path, 
         progress.done.fetch_add(bytes, Relaxed);
     };
     let starts = (have..file.size).step_by(PART as usize);
-    let parts: Vec<_> = starts.map(|from| hub.read(source, from, (from + PART).min(file.size), &count)).collect();
+    let parts = starts.map(|from| hub.read(source, from, (from + PART).min(file.size), &count));
     let mut parts = futures_util::stream::iter(parts).buffered(PARALLEL);
     while let Some(bytes) = parts.next().await {
         let bytes = bytes?;

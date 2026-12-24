@@ -2,12 +2,12 @@
 
 use super::Server;
 use super::stream::News;
-use crate::proto::{Call, Desk, End, Measured, Role, State};
+use crate::proto::{Call, Desk, End, Measured, Role, State, now};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 /// The screen shows at most this number of finished calls and speed samples.
 const CALLS: usize = 240;
@@ -29,8 +29,7 @@ pub struct Ticket {
 impl Ticket {
     pub fn new(server: &Arc<Server>, role: Role, questions: usize) -> Ticket {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-        let call = Call { id: NEXT.fetch_add(1, Relaxed), at, questions, ..Call::default() };
+        let call = Call { id: NEXT.fetch_add(1, Relaxed), at: now(), questions, ..Call::default() };
         server.board.change(|state| state.desk_mut(role).running.push(call.clone()));
         Ticket { server: server.clone(), role, model: None, record: Record::new(call, Instant::now()) }
     }
@@ -203,8 +202,7 @@ fn line(call: &Call) -> String {
         let speed = if call.speed > 0.0 { format!(" at {:.1} tokens/s", call.speed) } else { String::new() };
         parts.push(format!("wrote {} tokens{speed}", call.tokens_out));
     }
-    let end = (call.at + call.wait + call.took) / 1000;
-    format!("{} call {}", crate::log::clock(end), parts.join(", "))
+    format!("{} call {}", crate::log::clock(call.at + call.wait + call.took), parts.join(", "))
 }
 
 fn millis(from: Instant, to: Instant) -> u64 {

@@ -1,19 +1,25 @@
 //! States of the server for pictures and tests. The numbers are from a real Mac.
 
-use super::proto::{Call, Desk, Download, End, Found, Machine, Measured, Model, Role, State, Status};
-use std::time::{SystemTime, UNIX_EPOCH};
+use super::proto::{Call, Desk, Download, End, Found, Machine, Measured, Model, Role, State, Status, now};
 
 const GB: f64 = 1e9;
 const CLEF: &str = "mlx-community/clef-8bit";
 const FLASH: &str = "mlx-community/clef-flash-8bit";
 const QWEN: &str = "mlx-community/Qwen3.6-35B-A3B-8bit";
 
-fn gb(size: f64) -> u64 {
-    (size * GB) as u64
+/// Numbers that look random. The same start gives the same ones.
+pub struct Dice(pub u64);
+
+impl Dice {
+    /// A number below `count`.
+    pub fn roll(&mut self, count: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) as usize % count
+    }
 }
 
-pub fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+fn gb(size: f64) -> u64 {
+    (size * GB) as u64
 }
 
 fn model(id: &str, role: Role, size: f64, memory: f64, speed: f32, decision: f32) -> Model {
@@ -70,11 +76,8 @@ pub fn busy() -> State {
     let now = now();
     state.machine.gpu = 0.86;
     state.machine.heat = Some(63.0);
-    let mut seed = 11_u64;
-    let mut random = |limit: u64| {
-        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-        (seed >> 33) % limit
-    };
+    let mut dice = Dice(11);
+    let mut random = |limit| dice.roll(limit) as u64;
     for number in 0..90 {
         let questions = 1 + random(6) as usize;
         let tokens_in = 120 + random(500) + if random(9) == 0 { 2500 } else { 0 };
@@ -137,15 +140,11 @@ pub fn loading() -> State {
     state.system1.memory = gb(12.8);
     state.inference.next = Some("mlx-community/Qwen3.8-27B-4bit".into());
     state.downloads = vec![Download {
-        model: "mlx-community/Qwen3.8-27B-4bit".into(),
-        role: Role::Inference,
         size: gb(16.1),
-        own_program: false,
         total: gb(16.12),
         done: gb(7.4),
         rate: 84e6,
-        stopped: false,
-        problem: None,
+        ..Download::new("mlx-community/Qwen3.8-27B-4bit", Role::Inference)
     }];
     state
 }

@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -300,6 +301,21 @@ pub struct Download {
 }
 
 impl Download {
+    /// A download that starts now.
+    pub fn new(model: &str, role: Role) -> Download {
+        Download {
+            model: model.into(),
+            role,
+            size: 0,
+            own_program: false,
+            total: 0,
+            done: 0,
+            rate: 0.0,
+            stopped: false,
+            problem: None,
+        }
+    }
+
     /// How much is here, from 0 to 1.
     pub fn share(&self) -> f32 {
         if self.total == 0 { 0.0 } else { (self.done as f32 / self.total as f32).min(1.0) }
@@ -310,6 +326,18 @@ impl Download {
         let percent = (self.share() * 100.0).round() as u8;
         if self.done < self.total { percent.min(99) } else { percent }
     }
+}
+
+/// A message as one line of JSON.
+pub fn line(message: &impl Serialize) -> Vec<u8> {
+    let mut line = serde_json::to_vec(message).unwrap_or_default();
+    line.push(b'\n');
+    line
+}
+
+/// The Unix time in milliseconds.
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
 /// The last part of a model name, without the owner or the folder.

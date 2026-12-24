@@ -2,7 +2,8 @@
 
 use crate::stage::proto::Role::{Inference, System1};
 use crate::stage::proto::{Found, Order, Reply, Role, State, Status};
-use crate::stage::site::{self, REVISION, Site, TAGGED};
+use crate::stage::scenes::Dice;
+use crate::stage::site::{REVISION, Site, TAGGED};
 use crate::stage::{self, Link, World, until};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -380,9 +381,10 @@ async fn a_download_that_ends_when_nobody_wants_it_is_complete_or_gone() {
     let (mut world, site) = world().await;
     site.model("org/writer", "qwen3", KB, json!({"speed": 1000}));
     let mut link = world.start().await;
-    for round in 0..60 {
+    let mut dice = Dice(1);
+    for _ in 0..60 {
         link.order(download(Inference, "org/writer")).await;
-        tokio::time::sleep(Duration::from_millis(site::random(round) % 12)).await;
+        tokio::time::sleep(Duration::from_millis(dice.roll(12) as u64)).await;
         link.order(Order::ForgetDownload { model: "org/writer".into() }).await;
         link.settle().await;
         assert!(link.state.downloads.is_empty());
@@ -394,25 +396,20 @@ async fn a_download_that_ends_when_nobody_wants_it_is_complete_or_gone() {
 /// Random orders, failures of the site, new commits, and new starts of the server.
 #[tokio::test]
 async fn a_storm_ends_with_correct_files() {
-    let seed = std::env::var("SEED").map_or(1, |seed| seed.parse().unwrap());
-    let mut number = seed * 1_000_000;
-    let mut random = |below: u64| {
-        number += 1;
-        site::random(number) % below
-    };
+    let mut dice = Dice(std::env::var("SEED").map_or(1, |seed| seed.parse().unwrap()));
     let (mut world, site) = world().await;
     let models = ["org/one", "org/two"];
     for model in models {
-        site.model(model, "qwen3", (random(900) as usize + 1) * KB, json!({"speed": 1000}));
+        site.model(model, "qwen3", (dice.roll(900) + 1) * KB, json!({"speed": 1000}));
     }
     // An older version of this model is complete. It must stay.
     let old = world.model("org/two", "qwen3", 1000, json!({}));
-    site.trouble.store(random(50), Relaxed);
+    site.trouble.store(dice.roll(50) as u64, Relaxed);
     let mut link = world.start().await;
     for _ in 0..14 {
-        let model = models[random(2) as usize].to_string();
+        let model = models[dice.roll(2)].to_string();
         let start = Order::Download { role: Inference, model: model.clone() };
-        match random(14) {
+        match dice.roll(14) {
             0..5 => link.order(start).await,
             5..7 => {
                 link.order(Order::StopDownload { model: model.clone() }).await;
@@ -421,7 +418,7 @@ async fn a_storm_ends_with_correct_files() {
             }
             // A stop and a start in one moment.
             7..9 => {
-                for _ in 0..random(20) {
+                for _ in 0..dice.roll(20) {
                     link.order(Order::StopDownload { model: model.clone() }).await;
                     link.order(start.clone()).await;
                 }
@@ -437,7 +434,7 @@ async fn a_storm_ends_with_correct_files() {
                 link = world.start().await;
             }
         }
-        tokio::time::sleep(Duration::from_millis(random(60))).await;
+        tokio::time::sleep(Duration::from_millis(dice.roll(60) as u64)).await;
     }
     site.trouble.store(0, Relaxed);
     for model in models {

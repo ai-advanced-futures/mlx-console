@@ -1,10 +1,9 @@
 //! The log of one role, in its column.
 
 use super::paint::{Paint, wrap};
+use crate::log::LINES;
 use crate::proto::Role;
 use ratatui::layout::Rect;
-
-const LINES: usize = 2000;
 
 #[derive(Default)]
 pub struct LogView {

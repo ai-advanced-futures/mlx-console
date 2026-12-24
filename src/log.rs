@@ -7,7 +7,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-const LINES: usize = 2000;
+/// The newest lines. The screen keeps the same number.
+pub const LINES: usize = 2000;
 /// A log file that is larger than this becomes `name.old.log`, and a new one starts.
 const FILE_SIZE: u64 = 5_000_000;
 /// An error that is older than this number of lines is not the reason for a stop.
@@ -109,12 +110,12 @@ fn plain(line: &str) -> String {
     text
 }
 
-/// The time of day for a Unix time in seconds, as `21:07:45`.
+/// The time of day for a Unix time in milliseconds, as `21:07:45`.
 pub fn clock(at: u64) -> String {
     // SAFETY: all zeros is a correct `tm`, and `localtime_r` writes only to it.
     let time = unsafe {
         let mut time: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&(at as libc::time_t), &mut time);
+        libc::localtime_r(&((at / 1000) as libc::time_t), &mut time);
         time
     };
     format!("{:02}:{:02}:{:02}", time.tm_hour, time.tm_min, time.tm_sec)

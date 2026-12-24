@@ -1,7 +1,7 @@
 //! The connection from a screen or a command to the server.
 
 use crate::paths;
-use crate::proto::{Order, Reply, State};
+use crate::proto::{Order, Reply, State, line};
 use anyhow::{Context, Result, bail};
 use std::fs::OpenOptions;
 use std::os::unix::process::CommandExt;
@@ -101,8 +101,6 @@ impl Replies {
 
 impl Orders {
     pub async fn send(&mut self, order: &Order) -> Result<()> {
-        let mut line = serde_json::to_vec(order)?;
-        line.push(b'\n');
-        Ok(self.0.write_all(&line).await?)
+        Ok(self.0.write_all(&line(order)).await?)
     }
 }

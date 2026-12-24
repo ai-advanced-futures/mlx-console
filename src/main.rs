@@ -181,17 +181,8 @@ mod tests {
 
     #[test]
     fn the_status_names_blocked_ports_and_downloads() {
-        let download = |stopped| Download {
-            model: "org/judge".into(),
-            role: Role::System1,
-            size: 9,
-            own_program: false,
-            total: 10,
-            done: 4,
-            rate: 0.0,
-            stopped,
-            problem: None,
-        };
+        let new = Download::new("org/judge", Role::System1);
+        let download = |stopped| Download { total: 10, done: 4, stopped, ..new.clone() };
         let addresses = [8001, 8002].map(|port| format!("http://127.0.0.1:{port}")).to_vec();
         let mut system1 = Desk { model: Some("old".into()), status: Status::Ready, addresses, ..Desk::default() };
         system1.blocked.insert(8001, "nginx uses it (process 7)".into());
