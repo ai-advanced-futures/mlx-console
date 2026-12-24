@@ -2,13 +2,14 @@
 
 use crate::stage::proto::Role::{Inference, System1};
 use crate::stage::proto::{Order, State, Status};
+use crate::stage::screen::Screen;
 use crate::stage::{self, CHAT, DECIDE, World, question, talk, until};
 use serde_json::{Value, json};
 use std::fs;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 #[tokio::test]
 async fn a_new_server_is_empty_and_says_so() {
@@ -97,10 +98,12 @@ async fn the_models_stay_while_an_editor_replaces_the_settings() {
     link.choose(Inference, "org/writer").await;
     let (file, text) = (world.path(".config/mlx-console/config.toml"), world.config());
     fs::remove_file(&file).unwrap();
-    sleep(Duration::from_millis(1300)).await;
+    // The server looks at the file each 250 ms.
+    sleep(Duration::from_millis(600)).await;
     assert!(!file.exists(), "the app made a new file");
-    world.edit(&text.replace("# my note", "# new note"));
-    sleep(Duration::from_millis(1300)).await;
+    world.edit(&format!("{text}[library]\nkeep_free_gb = 3\n"));
+    link.wait("the new settings", |state| state.machine.keep_free == 3 << 30).await;
+    sleep(Duration::from_millis(100)).await;
     assert_eq!(world.post(Inference, CHAT, talk(false, 1)).await.0, 200);
     let log = world.log(Inference);
     assert_eq!(log.lines().filter(|line| line.contains("options:")).count(), 1, "the model started again: {log}");
@@ -160,23 +163,26 @@ async fn screens_can_choose_at_the_same_moment() {
             two.order(choice(Inference, &writer)),
             three.order(Order::Rescan)
         );
-        for link in [&mut one, &mut two, &mut three] {
-            let has_both = |state: &State| {
-                let names = [&state.system1.model, &state.inference.model].map(Option::as_ref);
-                names == [Some(&judge), Some(&writer)]
-            };
-            link.wait("both choices", has_both).await;
+        let start = Instant::now();
+        while ![&judge, &writer].iter().all(|name| world.config().contains(&format!("\"{name}\""))) {
+            assert!(start.elapsed() < Duration::from_secs(20), "a choice is lost: {}", world.config());
+            // A screen that does not read stops the server from reading its orders.
+            for link in [&mut one, &mut two, &mut three] {
+                let _ = timeout(Duration::from_millis(1), link.reply()).await;
+            }
         }
-        let text = world.config();
-        assert!(text.contains("# my note") && text.contains("[runtime]"), "half of a file: {text}");
-        assert!(text.contains(&format!("\"{judge}\"")) && text.contains(&format!("\"{writer}\"")), "{text}");
+        assert!(world.config().contains("# my note") && world.config().contains("[runtime]"), "{}", world.config());
     }
-    // The server looks at the file each second. This must not bring an older choice back.
-    sleep(Duration::from_millis(1200)).await;
-    let are_ready = |state: &State| [&state.system1, &state.inference].iter().all(|desk| desk.status == Status::Ready);
-    let state = one.wait("both models", are_ready).await;
-    let names = [&state.system1.model, &state.inference.model].map(Option::as_deref);
-    assert_eq!(names, [Some("org/judge"), Some("org/writer")]);
+    // The server looks at the file each 250 ms. This must not bring an older choice back.
+    sleep(Duration::from_millis(600)).await;
+    for link in [&mut one, &mut two, &mut three] {
+        let run = |state: &State| {
+            let desks = [&state.system1, &state.inference];
+            desks.map(|desk| desk.model.as_deref()) == [Some("org/judge"), Some("org/writer")]
+                && desks.iter().all(|desk| desk.status == Status::Ready)
+        };
+        link.wait("both models", run).await;
+    }
 }
 
 #[tokio::test]
@@ -192,6 +198,19 @@ async fn only_one_server_runs() {
     assert_eq!(status, "System 1: no model\nInference: no model\n");
     let json: Value = serde_json::from_slice(&world.run(&["status", "--json"]).stdout).unwrap();
     assert_eq!(json["system1"]["status"], "empty");
+}
+
+#[tokio::test]
+async fn screens_can_start_at_the_same_moment() {
+    let mut world = World::new();
+    // No Hugging Face in this test.
+    world.env.push(("HF_ENDPOINT".into(), "http://127.0.0.1:9".into()));
+    let screens: Vec<_> = (0..4).map(|_| Screen::open(&world, 100, 30)).collect();
+    for screen in &screens {
+        screen.wait("Type a name").await;
+    }
+    let output = fs::read_to_string(world.path("Library/Logs/mlx-console/server.log")).unwrap();
+    assert_eq!(output.matches("mlx-console 1.0.0 runs").count(), 1, "{output}");
 }
 
 #[tokio::test]

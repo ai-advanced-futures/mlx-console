@@ -57,10 +57,12 @@ impl Client {
         let start = Instant::now();
         // A server that stops at this moment needs some seconds before a new one can start.
         while start.elapsed() < Duration::from_secs(15) {
+            // If another screen started a server at the same moment, this one ends after that one is open.
+            let has_ended = server.try_wait()?.is_some();
             if let Some(client) = Client::connect().await {
                 return Ok(client);
             }
-            if server.try_wait()?.is_some() {
+            if has_ended {
                 let text = std::fs::read_to_string(&log).unwrap_or_default();
                 let reason = text.lines().last().unwrap_or_default();
                 bail!("the server does not start: {}", reason.trim_start_matches("mlx-console: "));

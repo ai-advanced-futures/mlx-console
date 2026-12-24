@@ -155,3 +155,54 @@ fn summary(state: &State, role: Role) -> String {
     }
     text
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proto::{Desk, Download};
+
+    #[test]
+    fn the_status_tells_what_each_model_does() {
+        assert_eq!(summary(&State::default(), Role::System1), "System 1: no model");
+        let (address, model) = ("http://127.0.0.1:8003".to_string(), Some("org/writer".to_string()));
+        for (status, text) in [
+            (Status::Stopped, "is stopped"),
+            (Status::Preparing, "prepares"),
+            (Status::Loading(0.254), "loads, 25%"),
+            (Status::Ready, "runs at http://127.0.0.1:8003"),
+            (Status::Stopping, "stops"),
+            (Status::Failed("no memory".into()), "does not run: no memory"),
+        ] {
+            let inference = Desk { model: model.clone(), addresses: vec![address.clone()], status, ..Desk::default() };
+            let state = State { inference, ..State::default() };
+            assert_eq!(summary(&state, Role::Inference), format!("Inference: writer {text}"));
+        }
+    }
+
+    #[test]
+    fn the_status_names_blocked_ports_and_downloads() {
+        let download = |stopped| Download {
+            model: "org/judge".into(),
+            role: Role::System1,
+            size: 9,
+            own_program: false,
+            total: 10,
+            done: 4,
+            rate: 0.0,
+            stopped,
+            problem: None,
+        };
+        let addresses = [8001, 8002].map(|port| format!("http://127.0.0.1:{port}")).to_vec();
+        let mut system1 = Desk { model: Some("old".into()), status: Status::Ready, addresses, ..Desk::default() };
+        system1.blocked.insert(8001, "nginx uses it (process 7)".into());
+        let mut state = State { system1, downloads: vec![download(false), download(true)], ..State::default() };
+        let lines = "System 1: old runs at http://127.0.0.1:8002\n  \
+                     Port 8001 does not give this model: nginx uses it (process 7)\n  \
+                     The download of judge is at 40%\n  The download of judge stopped at 40%";
+        assert_eq!(summary(&state, Role::System1), lines);
+        assert_eq!(summary(&state, Role::Inference), "Inference: no model");
+        // Without a free port, the model has no address.
+        state.system1.blocked.insert(8002, "nginx uses it (process 7)".into());
+        assert!(summary(&state, Role::System1).starts_with("System 1: old runs\n"));
+    }
+}

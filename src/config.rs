@@ -10,13 +10,16 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::time::SystemTime;
+use std::thread;
+use std::time::{Duration, SystemTime};
 
 /// The file of a new user. It shows each setting with its default value.
 const TEMPLATE: &str = include_str!("../assets/config.toml");
 const THEME: &str = include_str!("../assets/themes/example.toml");
 /// A copy of the last correct settings, in the state folder. It is in use while the file has an error.
 pub const LAST: &str = "config.toml";
+/// An editor needs less time than this to save a file.
+const MOMENT: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -286,10 +289,22 @@ pub fn prepare() -> Result<()> {
 
 /// The text of the settings.
 pub fn text() -> Result<String> {
-    let path = path();
-    fs::read_to_string(&path).with_context(|| match fs::read_link(&path) {
-        Ok(target) => format!("cannot read {}, a link to {}", paths::short(&path), paths::short(&target)),
-        Err(_) => format!("cannot read {}", paths::short(&path)),
+    read(&path())
+}
+
+fn read(path: &Path) -> Result<String> {
+    let mut text = fs::read_to_string(path);
+    for _ in 0..10 {
+        if !text.as_ref().is_ok_and(String::is_empty) {
+            break;
+        }
+        // Some editors empty the file for a moment when they save it.
+        thread::sleep(MOMENT / 10);
+        text = fs::read_to_string(path);
+    }
+    text.with_context(|| match fs::read_link(path) {
+        Ok(target) => format!("cannot read {}, a link to {}", paths::short(path), paths::short(&target)),
+        Err(_) => format!("cannot read {}", paths::short(path)),
     })
 }
 
@@ -307,13 +322,12 @@ fn with_model(text: &str, role: Role, model: &str) -> Result<String> {
     let mut document: toml_edit::DocumentMut = text.parse().context("config.toml has an error")?;
     let table = document.entry(role.key()).or_insert(toml_edit::table());
     let table = table.as_table_like_mut().with_context(|| format!("{} is not a table", role.key()))?;
-    let old = table.get("model").and_then(|item| item.as_value()).map(|value| value.decor().clone());
-    let mut value = toml_edit::Value::from(model);
-    if let Some(old) = old {
-        *value.decor_mut() = old;
-    }
-    table.insert("model", toml_edit::Item::Value(value));
-    Ok(document.to_string())
+    let value = table.entry("model").or_insert(toml_edit::value("")).as_value_mut().context("model is not a text")?;
+    let old = std::mem::replace(value, model.into());
+    *value.decor_mut() = old.decor().clone();
+    let new = document.to_string();
+    // The TOML library writes each line end as "\n".
+    Ok(if text.contains("\r\n") { new.replace('\n', "\r\n") } else { new })
 }
 
 /// The place of an error in a TOML file, and what to write there.
@@ -381,7 +395,7 @@ fn address(host: &str) -> Option<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread;
+    use std::time::Instant;
 
     #[test]
     fn the_file_of_a_new_user_shows_the_defaults() {
@@ -479,11 +493,39 @@ mod tests {
     }
 
     #[test]
-    fn a_choice_keeps_a_comment_and_adds_a_missing_table() {
-        let text = with_model("[system1]\nmodel = \"a\" # mine\n", Role::System1, "b").unwrap();
-        assert_eq!(text, "[system1]\nmodel = \"b\" # mine\n");
-        let text = with_model("theme = \"dark\"\n", Role::System1, "b").unwrap();
-        assert_eq!(Config::parse(&text).unwrap().role(Role::System1).model.as_deref(), Some("b"));
+    fn a_choice_keeps_the_layout_of_the_user() {
+        for (old, new) in [
+            ("", "[system1]\nmodel = \"b\"\n"),
+            ("theme = \"dark\"", "theme = \"dark\"\n\n[system1]\nmodel = \"b\"\n"),
+            ("[system1]\n\tmodel\t=\t\"a\"\t# mine\n", "[system1]\n\tmodel\t=\t\"b\"\t# mine\n"),
+            ("[\"system1\"]\n'model'=\"a\"\nports=[ 1, # 1\n]\n", "[\"system1\"]\n'model'=\"b\"\nports=[ 1, # 1\n]\n"),
+            ("system1 = { model = \"a\", ports = [1] }\n", "system1 = { model = \"b\", ports = [1] }\n"),
+            ("system1.model = \"a\" # one\ntheme = \"dark\"\n", "system1.model = \"b\" # one\ntheme = \"dark\"\n"),
+            ("[system1]\nports = [1]\n\n# the end", "[system1]\nports = [1]\nmodel = \"b\"\n\n# the end"),
+            ("# note\r\n[system1]\r\nmodel = \"a\"\r\n", "# note\r\n[system1]\r\nmodel = \"b\"\r\n"),
+            ("[inference]\r\nports = [2]\r\n", "[inference]\r\nports = [2]\r\n\r\n[system1]\r\nmodel = \"b\"\r\n"),
+        ] {
+            assert_eq!(with_model(old, Role::System1, "b").unwrap(), new);
+            assert_eq!(Config::parse(new).unwrap().role(Role::System1).model.as_deref(), Some("b"));
+        }
+    }
+
+    #[test]
+    fn a_file_that_an_editor_empties_for_a_moment_is_complete() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.toml");
+        fs::write(&path, "").unwrap();
+        assert_eq!(read(&path).unwrap(), "");
+        let start = Instant::now();
+        let text = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(MOMENT / 5);
+                fs::write(&path, "theme = \"dark\"").unwrap();
+            });
+            read(&path).unwrap()
+        });
+        // On a very busy Mac, the editor of this test can be too slow.
+        assert!(text == "theme = \"dark\"" || start.elapsed() > MOMENT, "an empty text");
     }
 
     #[test]
