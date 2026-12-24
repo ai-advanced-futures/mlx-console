@@ -4,6 +4,8 @@ mod column;
 mod help;
 mod log;
 mod motion;
+#[cfg(test)]
+mod pages;
 mod paint;
 mod picker;
 mod stage;
@@ -36,9 +38,12 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use terminal::Terminal;
+use terminal::{Codes, Terminal};
 use theme::{Depth, Rgb, Theme};
 use tokio::signal::unix::{SignalKind, signal};
+
+/// The time between two looks at the settings.
+const LOOK: Duration = Duration::from_millis(if cfg!(debug_assertions) { 250 } else { 1000 });
 
 /// The time that a message stays.
 const MESSAGE: Duration = Duration::from_secs(4);
@@ -86,17 +91,6 @@ struct Side {
     picker: Picker,
 }
 
-/// A code from the terminal that comes as keys, because the library for the input does not know it.
-#[derive(Clone, Copy, PartialEq)]
-enum Code {
-    /// The user pressed Escape. When a mouse move or a key comes in the same moment, its start is lost.
-    Escape,
-    /// The rest of that move or key: numbers, and then a letter or `~`.
-    Rest,
-    /// A slow terminal tells its colors after the start: `alt+]`, a text, and `alt+\` or `ctrl+g`.
-    Colors,
-}
-
 struct App {
     state: State,
     config: Config,
@@ -121,8 +115,7 @@ struct App {
     ends: bool,
     /// The window has no room for a picture.
     is_small: bool,
-    /// The code that comes now, and the time of its first key.
-    code: Option<(Code, Instant)>,
+    codes: Codes,
     mouse: Option<Position>,
     spots: Vec<(Rect, Action)>,
     orders: Vec<Order>,
@@ -143,7 +136,7 @@ pub async fn run(client: Client, state: State) -> Result<String> {
     let mut terminal = Terminal::open(config.mouse)?;
     let mut app = App::new(state, config, terminal::colors());
     let mut events = EventStream::new();
-    let mut second = tokio::time::interval(Duration::from_secs(1));
+    let mut look = tokio::time::interval(LOOK);
     let mut stop = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut redraw = true;
@@ -171,7 +164,7 @@ pub async fn run(client: Client, state: State) -> Result<String> {
                 }
             }
             () = tokio::time::sleep(app.pause()) => {}
-            _ = second.tick() => {
+            _ = look.tick() => {
                 redraw = app.read_config();
                 if redraw {
                     terminal.mouse(app.config.mouse)?;
@@ -220,7 +213,7 @@ impl App {
             asks_to_stop: None,
             ends: false,
             is_small: false,
-            code: None,
+            codes: Codes::default(),
             mouse: None,
             spots: Vec::new(),
             orders: Vec::new(),
@@ -317,6 +310,7 @@ impl App {
             Action::Open(role) => {
                 self.focus = role;
                 self.orders.push(Order::Rescan);
+                self.close_log();
                 let side = &mut self.sides[role as usize];
                 side.view = View::Models;
                 side.picker.open(&self.state, role);
@@ -361,10 +355,7 @@ impl App {
                 if self.side(role).picker.close_question() {
                     return;
                 }
-                if self.view() == View::Log {
-                    self.orders.push(Order::Log { role: None });
-                    self.log.role = None;
-                }
+                self.close_log();
                 let side = self.side(role);
                 side.look.call = None;
                 side.view = View::Work;
@@ -380,6 +371,14 @@ impl App {
                 self.asks_to_stop = Some(Instant::now());
                 self.say(format!("Press {} again to stop both models", self.config.keys.stop_all.hint()));
             }
+        }
+    }
+
+    /// The selected column shows something else, so the server does not send its log anymore.
+    fn close_log(&mut self) {
+        if self.view() == View::Log {
+            self.orders.push(Order::Log { role: None });
+            self.log.role = None;
         }
     }
 
@@ -401,7 +400,9 @@ impl App {
 
     fn event(&mut self, event: Event) {
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release && !self.is_code(key) => self.key(key),
+            Event::Key(key) if key.kind != KeyEventKind::Release && !self.codes.has(key, Instant::now()) => {
+                self.key(key);
+            }
             Event::Mouse(mouse) => {
                 let position = Position::new(mouse.column, mouse.row);
                 self.mouse = Some(position);
@@ -426,29 +427,6 @@ impl App {
     /// True while letters go into the search field of the model list.
     fn types(&self) -> bool {
         self.view() == View::Models && self.help.is_none()
-    }
-
-    /// True if the user did not press this key: it is a part of a code from the terminal.
-    fn is_code(&mut self, key: KeyEvent) -> bool {
-        // Nobody presses two keys in 10 milliseconds, but the colors can come in parts.
-        let is_new = |(code, start): &(Code, Instant)| {
-            start.elapsed() < Duration::from_millis(if *code == Code::Colors { 500 } else { 10 })
-        };
-        let old = self.code.take().filter(is_new);
-        let start = old.map_or_else(Instant::now, |(_, start)| start);
-        let code = match (old.map(|(code, _)| code), key.code, key.modifiers) {
-            (_, KeyCode::Char(']'), KeyModifiers::ALT) => Code::Colors,
-            (Some(Code::Colors), KeyCode::Char('\\'), KeyModifiers::ALT) => return true,
-            (Some(Code::Colors), KeyCode::Char('g'), KeyModifiers::CONTROL) => return true,
-            (Some(Code::Colors), ..) => Code::Colors,
-            (Some(Code::Escape), KeyCode::Char('['), _) => Code::Rest,
-            (Some(Code::Rest), KeyCode::Char('0'..='9' | ';' | '<'), _) => Code::Rest,
-            (Some(Code::Rest), KeyCode::Char(_), _) => return true,
-            (_, KeyCode::Esc, _) => Code::Escape,
-            _ => return false,
-        };
-        self.code = Some((code, start));
-        code != Code::Escape
     }
 
     /// The role of the column under the mouse.
@@ -478,65 +456,61 @@ impl App {
         if has_alt(&key) {
             return self.key_with_alt(key);
         }
+        if let Some(action) = self.action(&key) {
+            return self.act(action);
+        }
         let role = self.focus;
         let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let types = self.types();
-        let has_text = types && !self.side(role).picker.text.is_empty();
         match key.code {
-            KeyCode::Char(letter) if types && !is_ctrl => {
-                return self.side(role).picker.edit(|text| text.push(letter));
-            }
-            KeyCode::Esc => return self.act(Action::Back),
-            KeyCode::Up => return self.go(role, -1),
-            KeyCode::Down => return self.go(role, 1),
-            KeyCode::PageUp => return self.go(role, -10),
-            KeyCode::PageDown => return self.go(role, 10),
-            KeyCode::Home => return self.go(role, -9999),
-            KeyCode::End => return self.go(role, 9999),
-            KeyCode::Enter if types => return self.act(Action::Choose),
-            KeyCode::Backspace if has_text => {
-                return self.side(role).picker.edit(|text| {
-                    text.pop();
-                });
-            }
-            KeyCode::Backspace | KeyCode::Delete if types => return self.act(Action::Remove),
+            KeyCode::Up => self.go(role, -1),
+            KeyCode::Down => self.go(role, 1),
+            KeyCode::PageUp => self.go(role, -10),
+            KeyCode::PageDown => self.go(role, 10),
+            KeyCode::Home => self.go(role, -9999),
+            KeyCode::End => self.go(role, 9999),
+            _ if !self.types() => {}
+            // These keys have the same meaning in most programs.
+            KeyCode::Char('u') if is_ctrl => self.side(role).picker.edit(String::clear),
+            KeyCode::Char('w') if is_ctrl => self.side(role).picker.edit(cut_word),
+            KeyCode::Char(letter) if !is_ctrl => self.side(role).picker.edit(|text| text.push(letter)),
+            KeyCode::Backspace => self.side(role).picker.edit(|text| {
+                text.pop();
+            }),
             _ => {}
         }
-        let keys = &self.config.keys;
-        let desk = self.state.desk(role);
-        let has_model = desk.model.is_some();
-        let action = if keys.close.has(&key) {
-            Action::Close
-        } else if keys.switch.has(&key) {
-            Action::Switch
-        } else if keys.choose.has(&key) {
-            Action::Open(role)
-        } else if keys.stop.has(&key) && has_model {
-            Action::Power(role)
-        } else if keys.restart.has(&key) && has_model {
-            Action::Restart(role)
-        } else if keys.log.has(&key) {
-            if self.view() == View::Log && self.help.is_none() { Action::Back } else { Action::Log(role) }
-        } else if keys.copy.has(&key)
-            && let Some(address) = desk.open_addresses().next()
-        {
-            Action::Copy(address.clone())
-        } else if keys.settings.has(&key) {
-            Action::Settings
-        } else if keys.help.has(&key) {
-            Action::Help
-        } else if keys.stop_all.has(&key) {
-            Action::StopAll
-        } else {
-            // These keys have the same meaning in most programs, so they work when no action has them.
-            return match key.code {
-                KeyCode::Char('c') if is_ctrl => self.act(Action::Close),
-                KeyCode::Char('u') if is_ctrl && types => self.side(role).picker.edit(String::clear),
-                KeyCode::Char('w') if is_ctrl && types => self.side(role).picker.edit(cut_word),
-                _ => {}
-            };
-        };
-        self.act(action);
+    }
+
+    /// The action of a key. Without one, the key moves something, edits the text, or does nothing.
+    fn action(&self, key: &KeyEvent) -> Option<Action> {
+        let role = self.focus;
+        let (keys, desk) = (&self.config.keys, self.state.desk(role));
+        let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let types = self.types();
+        Some(match key.code {
+            KeyCode::Char(_) if types && !is_ctrl => return None,
+            KeyCode::Esc => Action::Back,
+            KeyCode::Enter if types => Action::Choose,
+            KeyCode::Backspace if types && !self.sides[role as usize].picker.text.is_empty() => return None,
+            KeyCode::Backspace | KeyCode::Delete if types => Action::Remove,
+            _ if keys.close.has(key) => Action::Close,
+            _ if keys.switch.has(key) => Action::Switch,
+            _ if keys.choose.has(key) => Action::Open(role),
+            _ if keys.stop.has(key) && desk.model.is_some() => Action::Power(role),
+            _ if keys.restart.has(key) && desk.model.is_some() => Action::Restart(role),
+            _ if keys.log.has(key) && self.view() == View::Log && self.help.is_none() => Action::Back,
+            _ if keys.log.has(key) => Action::Log(role),
+            _ if keys.copy.has(key)
+                && let Some(address) = desk.open_addresses().next() =>
+            {
+                Action::Copy(address.clone())
+            }
+            _ if keys.settings.has(key) => Action::Settings,
+            _ if keys.help.has(key) => Action::Help,
+            _ if keys.stop_all.has(key) => Action::StopAll,
+            // This key closes most programs, so it works when no action has it.
+            KeyCode::Char('c') if is_ctrl => Action::Close,
+            _ => return None,
+        })
     }
 
     /// A terminal sends Alt and a key as Escape and that key. tmux does the same with an Escape that
@@ -581,6 +555,10 @@ impl App {
     fn draw(&mut self, frame: &mut Frame) {
         self.motion.step();
         self.spots.clear();
+        // The lists can have other rows now, and the keys, the memory bar, and the question follow them.
+        for role in Role::ALL {
+            self.sides[role as usize].picker.go(0, &self.state, role);
+        }
         let hints = self.hints();
         let screen = frame.area();
         self.is_small = screen.width < 34 || screen.height < 5;

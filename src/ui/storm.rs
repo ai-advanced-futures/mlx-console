@@ -1,11 +1,11 @@
 //! Random sessions, to find what no other test thinks of.
 
+use super::pages::{Page, check, key};
 use super::*;
 use crate::keys::Keys;
 use crate::proto::{Call, Desk, Download, End, Found, Machine, Measured, Model, Status};
 use KeyCode::{Backspace, Char, Delete, Down, End as Last, Enter, Esc, Home, PageDown, Tab, Up};
 use crossterm::event::MouseEvent;
-use ratatui::backend::TestBackend;
 
 const PROBLEM: &str = "The disk has 3.1 GB free, but the download needs 58 GB.";
 const NAMES: [&str; 8] = [
@@ -134,22 +134,45 @@ impl Dice {
     }
 }
 
+/// True if an order is what the text beside a key says.
+fn does(text: &str, order: &Order) -> bool {
+    matches!(
+        (text, order),
+        ("use" | "use it", Order::Choose { .. })
+            | ("download and use" | "download it" | "continue the download", Order::Download { .. })
+            | ("stop the download", Order::StopDownload { .. })
+            | ("remove the download", Order::ForgetDownload { .. })
+            | ("stop", Order::Stop { .. })
+            | ("start", Order::Start { .. })
+            | ("restart", Order::Restart { .. })
+    )
+}
+
 /// No input stops the screen, and it acts only on a model that is in the picture.
 #[test]
 fn random_sessions_do_only_what_the_screen_shows() {
-    let mut dice = Dice(1);
-    for session in 0..250 {
+    let count = std::env::var("SESSIONS").map_or(25, |count| count.parse().unwrap());
+    std::thread::scope(|scope| (1..11).map(|seed| scope.spawn(move || sessions(seed, count))).for_each(drop));
+}
+
+fn sessions(seed: u64, count: usize) {
+    let mut dice = Dice(seed);
+    let colors = [None, Some((Rgb(220, 220, 220), Rgb(21, 25, 31))), Some((Rgb(34, 34, 34), Rgb(255, 255, 255)))];
+    for _ in 0..count {
         let mut config = Config::default();
-        config.motion = session % 2 == 0;
+        config.motion = dice.roll(2) == 0;
         // The clipboard belongs to the user.
         config.keys.copy = Keys::new(&[]);
         let (width, height) = dice.size();
-        let mut page = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
-        let mut app = App::new(dice.state(), config, None);
-        app.orders.clear();
+        let app = App::new(dice.state(), config, dice.pick(&colors));
+        let mut page = Page::new(app, width, height);
+        page.app.orders.clear();
         let mut history = Vec::new();
         for _ in 0..50 {
-            let area = page.draw(|frame| app.draw(frame)).unwrap().area;
+            page.draw();
+            check(&page, &format!("{history:#?}"));
+            let area = page.picture.area;
+            let app = &mut page.app;
             let mut shown = Vec::new();
             for (spot, action) in &app.spots {
                 let is_inside = spot.right() <= area.right() && spot.bottom() <= area.bottom();
@@ -163,8 +186,19 @@ fn random_sessions_do_only_what_the_screen_shows() {
                 }
             }
             app.spots.retain(|(_, action)| !matches!(action, Action::Copy(_)));
+            // The row, the memory bar, and the question are about the same model.
+            let hints = if app.is_small || app.ends { Vec::new() } else { app.hints() };
+            let focus = app.focus;
+            let picker = &app.sides[focus as usize].picker;
+            let [selected, asked] = picker.models().map(|model| model.map(str::to_string));
+            if app.types() && !app.is_small {
+                let trial = picker.trial(&app.state, focus).map(|trial| trial.name);
+                assert!(trial.is_none() || trial == selected, "{trial:?} {selected:?} {history:#?}");
+                assert!(asked.is_none() || asked == selected, "{asked:?} {selected:?} {history:#?}");
+                assert!(selected.is_none() || shown.contains(selected.as_ref().unwrap()), "{selected:?} {history:#?}");
+            }
             let role = dice.pick(&Role::ALL);
-            match dice.roll(14) {
+            match dice.roll(16) {
                 0 => {
                     history.push("a new state".to_string());
                     app.take(Reply::State(Box::new(dice.state())));
@@ -178,7 +212,25 @@ fn random_sessions_do_only_what_the_screen_shows() {
                 3 => {
                     let (width, height) = dice.size();
                     history.push(format!("{width} x {height}"));
-                    page.backend_mut().resize(width, height);
+                    page.window.backend_mut().resize(width, height);
+                }
+                4 => {
+                    history.push("new settings".to_string());
+                    app.config.keys.stop = Keys::new(dice.pick(&[&["s"], &["o"], &[]]));
+                    app.config.keys.switch = Keys::new(dice.pick(&[&["tab", "left"], &["left"], &[]]));
+                    app.config.keys.help = Keys::new(dice.pick(&[&["?"], &["f5"]]));
+                    app.config.mouse = dice.roll(2) == 0;
+                    app.motion.on = dice.roll(2) == 0;
+                }
+                5 | 6 if !hints.is_empty() => {
+                    let (name, text, action) = dice.pick(&hints);
+                    history.push(format!("{name} {text}"));
+                    app.event(Event::Key(key(&name)));
+                    if matches!(action, Action::Choose | Action::Power(_) | Action::Restart(_)) {
+                        let order = app.orders.iter().find(|order| **order != Order::Rescan);
+                        let has_question = app.sides[focus as usize].picker.has_question() && asked.is_none();
+                        assert!(order.is_some_and(|order| does(text, order)) || has_question, "{order:?} {history:#?}");
+                    }
                 }
                 _ => {
                     let event = dice.event();
@@ -186,6 +238,7 @@ fn random_sessions_do_only_what_the_screen_shows() {
                     app.event(event);
                 }
             }
+            let app = &mut page.app;
             for role in Role::ALL {
                 let desk = app.state.desk(role);
                 let mut calls = desk.running.iter().chain(&desk.calls);

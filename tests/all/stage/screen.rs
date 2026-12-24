@@ -38,10 +38,11 @@ impl Terminal {
     fn show(&mut self, bytes: &[u8]) {
         self.part.extend(bytes);
         let part = &self.part;
-        // The newest place where a picture starts, or where the first bytes of `START` are.
-        let start = (0..part.len()).rev().find(|at| START.starts_with(&part[*at..]) || part[*at..].starts_with(START));
-        let is_open = |start: &usize| !part[*start..].windows(END.len()).any(|bytes| bytes == END);
-        let end = start.filter(is_open).unwrap_or(part.len());
+        let last = |code: &[u8]| part.windows(code.len()).rposition(|bytes| bytes == code);
+        // A picture without its end stays here, and so do the first bytes of the next `START`.
+        let open = last(START).filter(|start| last(END).is_none_or(|end| end < *start));
+        let next = || (0..part.len()).rev().take(START.len()).find(|at| START.starts_with(&part[*at..]));
+        let end = open.or_else(next).unwrap_or(part.len());
         let ready: Vec<u8> = self.part.drain(..end).collect();
         self.parser.process(&ready);
     }
@@ -426,5 +427,20 @@ impl Image {
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.write_header().unwrap().write_image_data(&self.pixels).unwrap();
+    }
+}
+
+#[test]
+fn a_half_picture_is_not_shown() {
+    let picture = |row: &str| format!("\x1b[?2026h\x1b[1;1H{row}\x1b[2;1H{row}\x1b[?2026l");
+    let bytes = picture("aaa") + &picture("bbb");
+    for cut in 0..bytes.len() {
+        let mut terminal = Terminal { parser: Parser::new(cells(2), cells(3), 0), raw: Vec::new(), part: Vec::new() };
+        for part in [&bytes[..cut], &bytes[cut..]] {
+            terminal.show(part.as_bytes());
+            let text = terminal.parser.screen().contents();
+            assert!(["", "aaa\naaa", "bbb\nbbb"].contains(&text.trim_end()), "cut at {cut}:\n{text}");
+        }
+        assert!(terminal.part.is_empty());
     }
 }

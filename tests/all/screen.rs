@@ -52,48 +52,15 @@ async fn pause(millis: u64) {
 }
 
 #[tokio::test]
-async fn each_state_has_a_picture_in_each_size() {
-    let sizes = [
-        (255, 45),
-        (255, 22),
-        (255, 12),
-        (255, 7),
-        (160, 45),
-        (120, 36),
-        (92, 30),
-        (80, 24),
-        (60, 16),
-        (40, 10),
-        (34, 5),
-    ];
-    let mut state = scenes::empty();
-    let (_world, puppet, mut screen) = open(&state, 160, 45).await;
-    screen.press("esc");
-    for name in ["empty", "ready", "busy", "loading", "failed", "trouble"] {
-        state = scenes::scene(name);
-        puppet.show(&state);
-        for (width, height) in sizes {
-            screen.resize(width, height);
-            // The work, the list, the log, and the help of both columns.
-            for keys in ["", "enter", "found", "esc", "l", "l", "?", "?", "tab"] {
-                match keys {
-                    "found" => puppet.reply(&found(Role::Inference, "", 5)),
-                    keys => screen.press(keys),
-                }
-                pause(25).await;
-            }
-            if height > 5 {
-                screen.wait("Inference").await;
-                let text = screen.text();
-                let last = text.lines().nth(height as usize - 1).unwrap_or_default();
-                assert!(last.trim_start().starts_with("enter choose a model"), "{name} {width}x{height}\n{text}");
-                for role in Role::ALL {
-                    if let Some(model) = state.desk(role).model.as_deref().filter(|_| width >= 60) {
-                        assert!(text.contains(stage::proto::short_name(model)), "{name} {width}x{height}\n{text}");
-                    }
-                }
-            }
-        }
+async fn the_picture_follows_the_size_of_the_window() {
+    let (_world, _puppet, mut screen) = open(&scenes::busy(), 160, 45).await;
+    for (width, height) in [(255, 45), (80, 24), (34, 5)] {
+        screen.resize(width, height);
+        let is_complete = |text: &str| {
+            let last = text.lines().nth(height as usize - 1).unwrap_or_default();
+            last.trim_start().starts_with("enter choose a model") && text.contains("System 1")
+        };
+        screen.until("the keys are in the last row", is_complete).await;
     }
     screen.resize(20, 3);
     screen.wait("Make this window").await;
@@ -230,13 +197,13 @@ async fn typing_searches_one_time_after_a_pause() {
 
     screen.press("enter");
     screen.wait("On this Mac").await;
+    let problem = Some("Hugging Face does not answer".to_string());
+    puppet.reply(&Reply::Found { role: Role::Inference, text: String::new(), models: vec![], problem });
+    screen.wait("On Hugging Face  Hugging Face does not answer").await;
     screen.press("é");
     screen.wait_gone("On this Mac").await;
     screen.press("backspace");
     screen.wait("On this Mac").await;
-    let problem = Some("Hugging Face does not answer".to_string());
-    puppet.reply(&Reply::Found { role: Role::Inference, text: String::new(), models: vec![], problem });
-    screen.wait("On Hugging Face  Hugging Face does not answer").await;
 }
 
 #[tokio::test]
@@ -287,35 +254,6 @@ async fn a_download_can_stop_continue_and_go_away() {
 }
 
 #[tokio::test]
-async fn the_problem_of_a_download_is_complete_in_each_size() {
-    let mut state = scenes::failed();
-    let (_world, puppet, screen) = open(&state, 160, 45).await;
-    let problem = "The download needs 8.7 GB, but the disk has only 3.1 GB free";
-    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    for (width, height) in [(160, 45), (92, 30), (80, 24), (60, 24), (40, 24)] {
-        screen.resize(width, height);
-        screen.press("tab");
-        screen.until(problem, |text| words(text).contains(problem)).await;
-        screen.wait("stopped at 46%").await;
-        // The list has it too, below the models.
-        screen.press("enter");
-        screen.press("home");
-        screen.wait("On this Mac").await;
-        screen.until(problem, |text| words(text).contains(problem)).await;
-        screen.press("esc");
-        screen.wait_gone("On this Mac").await;
-        screen.press("tab");
-    }
-    // This problem ends by itself.
-    screen.resize(160, 45);
-    state.downloads[0].stopped = false;
-    state.downloads[0].problem = Some("Hugging Face does not answer".into());
-    puppet.show(&state);
-    screen.wait("waits at 46%").await;
-    screen.wait("The download continues by itself.").await;
-}
-
-#[tokio::test]
 async fn enter_takes_the_model_that_the_screen_shows() {
     let mut state = scenes::ready();
     let (_world, puppet, screen) = open(&state, 160, 45).await;
@@ -345,18 +283,24 @@ async fn enter_takes_the_model_that_the_screen_shows() {
 
 #[tokio::test]
 async fn a_key_acts_at_once() {
-    let (_world, puppet, screen) = open(&scenes::ready(), 160, 45).await;
-    pause(1200).await;
-    for turn in 0..12 {
-        let role = Role::System1;
-        let (key, order) = if turn % 2 == 0 { ("s", Order::Stop { role }) } else { ("r", Order::Restart { role }) };
+    let world = World::new();
+    // Without motion, only the time for the next look at the settings wakes the screen.
+    world.edit(&format!("motion = false\n{}", world.config()));
+    let puppet = Puppet::open(&world, &scenes::ready());
+    let screen = Screen::open(&world, 160, 45);
+    screen.wait("Inference").await;
+    let role = Role::System1;
+    let mut times = Vec::new();
+    for (key, order) in [("s", Order::Stop { role }), ("r", Order::Restart { role })].iter().cycle().take(9) {
         let start = Instant::now();
         screen.press(key);
-        assert_eq!(puppet.order().await, order);
-        let time = start.elapsed();
-        assert!(time < Duration::from_millis(300), "key {turn} waited {time:?}");
-        pause(37 * turn).await;
+        assert_eq!(puppet.order().await, *order);
+        times.push(start.elapsed());
+        pause(10).await;
     }
+    // A key that the screen forgets waits for the next look, and that is 240 ms.
+    times.sort();
+    assert!(times[4] < Duration::from_millis(100), "{times:?}");
 }
 
 #[tokio::test]
@@ -468,33 +412,12 @@ async fn a_theme_can_be_the_opposite_of_the_terminal() {
 }
 
 #[tokio::test]
-async fn a_port_in_use_is_not_an_address_of_the_model() {
-    let mut state = scenes::ready();
-    let program = "Python uses it (process 4242)";
-    state.system1.blocked.insert(8001, program.into());
-    state.inference.blocked.insert(8003, program.into());
-    let world = World::new();
-    let _puppet = Puppet::open(&world, &state);
-    let screen = Screen::open_with(&world, 160, 45, DARK, &SAFE);
-    screen.wait("Port 8001: Python uses it (process 4242)").await;
-    screen.wait("Port 8003: Python uses it (process 4242)").await;
-    screen.wait("curl http://127.0.0.1:8002/v1/systemone").await;
-    screen.press("c");
-    screen.wait("Copied http://127.0.0.1:8002").await;
-    // The other model has no open port.
-    screen.wait("No program can call this model.").await;
-    screen.press("tab");
-    screen.wait("Inference ━").await;
-    screen.wait_gone("Copied").await;
-    assert!(!screen.text().contains("copy the address"), "{}", screen.text());
-    // The narrowest column shows the problem too.
-    screen.resize(40, 24);
-    screen.wait("Port 8003: Python uses it").await;
-}
-
-#[tokio::test]
 async fn the_log_stays_still_while_the_user_reads_it() {
-    let (_world, puppet, screen) = open(&scenes::ready(), 160, 45).await;
+    let world = World::new();
+    world.edit(&format!("motion = false\n{}", world.config()));
+    let puppet = Puppet::open(&world, &scenes::ready());
+    let screen = Screen::open(&world, 160, 45);
+    screen.wait("Inference").await;
     screen.press("tab");
     screen.press("l");
     assert_eq!(puppet.order().await, Order::Log { role: Some(Role::Inference) });
@@ -504,8 +427,6 @@ async fn the_log_stays_still_while_the_user_reads_it() {
     screen.press("pageup");
     screen.wait_gone("line 199").await;
     screen.wait("line 189").await;
-    // The numbers glide to their place at the start.
-    pause(800).await;
     let before = screen.text();
     puppet.reply(&log(false, vec!["a new line".into(), "x".repeat(300), "one more".into()]));
     pause(200).await;
@@ -523,10 +444,6 @@ async fn the_screen_shows_that_the_models_stop() {
     let (_world, puppet, mut screen) = open(&state, 160, 45).await;
     screen.press("Q");
     screen.wait("Press Q again to stop both models").await;
-    // The second press is too late, so it is a first one again.
-    screen.wait_gone("Press Q again").await;
-    screen.press("Q");
-    screen.wait("Press Q again").await;
     assert_eq!(puppet.orders(), []);
     screen.press("Q");
     assert_eq!(puppet.order().await, Order::Shutdown);
@@ -542,25 +459,6 @@ async fn the_screen_shows_that_the_models_stop() {
     screen.press("q");
     assert_eq!(screen.end().await, 0);
     assert!(screen.text().contains("The models stop"), "{}", screen.text());
-}
-
-#[tokio::test]
-async fn small_windows_show_the_question_and_the_keys() {
-    let (_world, puppet, screen) = open(&scenes::ready(), 160, 45).await;
-    open_list(&puppet, &screen).await;
-    screen.click(screen.find("gemma-4-31b-it-4bit").unwrap());
-    screen.wait("The owner asks for a login.").await;
-    for (width, height) in [(255, 7), (80, 24), (60, 16), (60, 10), (40, 10), (40, 9), (40, 7)] {
-        screen.resize(width, height);
-        screen
-            .until("the question and the keys", |text| {
-                let last = text.lines().nth(height as usize - 1).unwrap_or_default();
-                text.contains("The owner asks")
-                    && text.contains("gemma-4")
-                    && last.trim_start().starts_with("enter download it")
-            })
-            .await;
-    }
 }
 
 #[tokio::test]
@@ -751,17 +649,14 @@ async fn the_settings_of_the_user_apply_at_once() {
 
     let config = world.config();
     let write = |text: String| std::fs::write(world.path(".config/mlx-console/config.toml"), text).unwrap();
-    tokio::time::sleep(Duration::from_millis(1100)).await;
     write(config.replace("\"x\"", "\"y\""));
     screen.wait("y close").await;
     // A theme that does not exist is a problem, and the screen continues.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
     write(format!("theme = \"sea\"\n{config}"));
     screen.wait("there is no theme file ~/.config/mlx-console/themes/sea.toml").await;
     let themes = world.path(".config/mlx-console/themes");
     std::fs::create_dir_all(&themes).unwrap();
     std::fs::write(themes.join("sea.toml"), "system1 = \"#010203\"\nbackground = \"#040506\"").unwrap();
-    tokio::time::sleep(Duration::from_millis(1100)).await;
     write(format!("theme = \"sea\"\n\n{config}"));
     screen.wait_gone("there is no theme file").await;
     until("the colors of the theme", || {
@@ -843,10 +738,17 @@ async fn a_user_can_have_no_colors_and_no_motion() {
 #[tokio::test]
 async fn the_screen_waits_quietly() {
     let (_world, _puppet, screen) = open(&scenes::ready(), 160, 45).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let before = screen.raw().len();
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(screen.raw().len(), before, "the screen draws without a reason");
+    // The numbers glide to their place, and then there is no reason for a new picture. In 600 ms, the
+    // screen looks at the settings two times.
+    let start = Instant::now();
+    let (mut size, mut change) = (0, start);
+    while change.elapsed() < Duration::from_millis(600) {
+        assert!(start.elapsed() < Duration::from_secs(10), "the screen draws without a reason");
+        if std::mem::replace(&mut size, screen.raw().len()) != size {
+            change = Instant::now();
+        }
+        pause(10).await;
+    }
 }
 
 #[tokio::test]

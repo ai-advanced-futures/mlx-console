@@ -316,7 +316,6 @@ impl Picker {
         }
 
         let rows = self.rows(state, role);
-        self.mark(&rows, self.at(&rows));
         let mut area = below(area, if area.height > 8 { 2 } else { 1 });
         let bottom = area.bottom();
         // A question, or the problem of the selected download, is below the list.
@@ -415,8 +414,10 @@ fn draw_row(paint: &mut Paint, area: Rect, row: &Row, state: &State, role: Role,
         }
         return;
     }
+    // Weak text is hard to read on the color of the selected row.
+    let quiet = if is_selected { theme.normal() } else { theme.quiet() };
     if is_selected {
-        paint.fill_cells(area, theme.tint(color, 0.25));
+        paint.fill_cells(area, theme.tint(color, 0.2));
         paint.text(area.x, area.y, 1, "▌", theme.ink(color));
     }
     let id = row.id();
@@ -432,12 +433,12 @@ fn draw_row(paint: &mut Paint, area: Rect, row: &Row, state: &State, role: Role,
             _ => String::new(),
         };
         if area.width >= 62 {
-            paint.text_right(end, area.y, 15, &last, theme.quiet());
+            paint.text_right(end, area.y, 15, &last, quiet);
             left -= 17;
         }
         if state.machine.memory > 0 {
             let (text, style) = match fit(state, role, row.needs()) {
-                Fit::Fits => ("fits", theme.quiet()),
+                Fit::Fits => ("fits", quiet),
                 Fit::Tight => ("tight", theme.ink(theme.warning)),
                 Fit::TooLarge => ("too large", theme.ink(theme.error)),
             };
@@ -460,7 +461,7 @@ fn draw_row(paint: &mut Paint, area: Rect, row: &Row, state: &State, role: Role,
     if let Some((owner, _)) = id.split_once('/')
         && room >= 6
     {
-        paint.text(after + 2, area.y, room, owner, theme.quiet());
+        paint.text(after + 2, area.y, room, owner, quiet);
     }
 }
 
@@ -490,6 +491,14 @@ mod tests {
             rate: 0.0,
             stopped,
             problem: None,
+        }
+    }
+
+    impl Picker {
+        /// The model of the selected row, and the one in the question.
+        pub fn models(&self) -> [Option<&str>; 2] {
+            let selected = self.selected.as_ref().map(|(_, model)| model.as_str());
+            [selected, self.question.as_ref().map(|question| question.model.as_str())]
         }
     }
 

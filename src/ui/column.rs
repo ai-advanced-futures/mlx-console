@@ -55,7 +55,7 @@ impl Column<'_> {
                 && let Some(problem) = &download.problem
             {
                 let color = if download.stopped { paint.theme.error } else { paint.theme.warning };
-                for line in wrap_in(&words::sentence(problem), body.width.into(), 3) {
+                for line in wrap_in(&words::sentence(problem), body.width.into(), body.height.min(3).into()) {
                     paint.text(body.x, body.y, body.width, &line, paint.theme.ink(color));
                     body = below(body, 1);
                 }
@@ -109,9 +109,14 @@ impl Column<'_> {
         paint.spot(area, Action::Focus(self.role));
         let title = if self.is_focused { theme.strong() } else { theme.normal() };
         let mut x = paint.text(area.x, area.y, area.width, self.role.title(), title);
+        let mut status = status;
         if !tall && let Some(model) = &desk.model {
-            let width = area.right().saturating_sub(x + 5 + status.chars().count() as u16);
-            x = self.name(paint, Rect { x: x + 2, width, ..line }, model);
+            let room = area.right().saturating_sub(x + 5);
+            // In a narrow column, the name is more important than the number of requests.
+            if usize::from(room) < status.len() + 8 {
+                status = status.split(',').next().unwrap_or(status);
+            }
+            x = self.name(paint, Rect { x: x + 2, width: room.saturating_sub(status.len() as u16), ..line }, model);
         }
         let end = paint.text_right(area.right(), area.y, area.right() - x, status, theme.ink(color));
         let (rule, ink) = match self.is_focused {
@@ -257,7 +262,7 @@ impl Column<'_> {
                     (None, Some(call), _) if desk.speed > 0.0 => {
                         (desk.speed, format!("{} so far", words::count(call.tokens_out, "token")))
                     }
-                    (None, _, Some(call)) => (call.speed, format!("last answer, {}", answer(call))),
+                    (None, _, Some(call)) if call.speed > 0.0 => (call.speed, format!("last answer, {}", answer(call))),
                     _ if measured.speed > 0.0 => (measured.speed, before),
                     _ => return None,
                 };
@@ -486,20 +491,23 @@ impl Column<'_> {
         for (y, call) in (area.y + 1..area.bottom()).zip(calls.iter().skip(look.scroll)) {
             let row = Rect { y, height: 1, ..area };
             paint.spot(row, Action::Look(self.role, call.id));
-            if look.call == Some(call.id) {
+            let is_looked = look.call == Some(call.id);
+            if is_looked {
                 paint.fill_cells(row, theme.tint(theme.role(self.role), 0.2));
             }
-            paint.text(area.x, y, 8, &clock(call.at), theme.quiet());
+            // Weak text is hard to read on a color.
+            let quiet = if is_looked { theme.normal() } else { theme.quiet() };
+            paint.text(area.x, y, 8, &clock(call.at), quiet);
             let last = columns.len() - 1;
             let problem = match &call.end {
                 End::Failed(reason) => Some((reason.as_str(), theme.ink(theme.error))),
-                End::Left => Some(("the client left", theme.quiet())),
+                End::Left => Some(("the client left", quiet)),
                 _ => None,
             };
             if let Some((text, style)) = problem {
                 let width = place(last) - columns[last].width - area.x - 12;
                 paint.text(area.x + 11, y, width, text, style);
-                paint.text_right(place(last), y, columns[last].width, &(columns[last].text)(call), theme.quiet());
+                paint.text_right(place(last), y, columns[last].width, &(columns[last].text)(call), quiet);
                 continue;
             }
             let style = if call.end == End::Open { theme.ink(theme.role(self.role)) } else { theme.normal() };
