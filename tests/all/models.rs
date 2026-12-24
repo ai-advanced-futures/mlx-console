@@ -339,12 +339,11 @@ fn a_program_can_stop_in_its_first_moment() {
 }
 
 /// Orders and failures at random moments. After the last order, the models must be as this order says.
-/// `STORM=7 cargo test models::random` runs round 7, with more kinds of trouble.
+/// With `SEED`, there are more kinds of trouble, and the test needs more time.
 #[tokio::test]
 async fn random_orders_end_as_the_last_one_says() {
-    let round = std::env::var("STORM").ok().map(|round| round.parse().unwrap());
-    let (round, is_wild) = (round.unwrap_or(1), round.is_some());
-    let mut dice = Dice(round);
+    let is_wild = std::env::var("SEED").is_ok();
+    let mut dice = Dice::new();
     let mut world = World::new();
     for (name, load) in [("one", 0), ("two", 120)] {
         // A stubborn program needs one second for each stop.
@@ -438,7 +437,7 @@ async fn random_orders_end_as_the_last_one_says() {
             Some("away") => Status::Failed(format!("{} is not on this Mac", &model.as_deref().unwrap()[4..])),
             _ => Status::Ready,
         };
-        let what = format!("round {round}: {role:?} is {expected:?} with {model:?} after {steps:#?}");
+        let what = format!("{role:?} is {expected:?} with {model:?} after {steps:#?}");
         link.wait(&what, |state| state.desk(role).model == model && state.desk(role).status == expected).await;
         let (path, ask) = [(DECIDE, question("a")), (CHAT, talk(false, 1))][role as usize].clone();
         let (status, answer) = world.post(role, path, ask).await;

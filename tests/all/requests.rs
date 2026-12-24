@@ -413,15 +413,14 @@ async fn odd_client(world: &World, role: Role, number: usize, answers: &Mutex<Ve
 }
 
 #[tokio::test]
-async fn each_client_gets_its_own_answers() {
+async fn random_clients_get_their_own_answers() {
     let mut world = World::new();
     world.model("org/judge", "laya", 1000, json!({"decide_ms": 1}));
     world.model("org/writer", "qwen3", 1000, json!({"speed": 2000}));
     let mut link = world.start().await;
     link.choose(System1, "org/judge").await;
     link.choose(Inference, "org/writer").await;
-    // `SEED=5 cargo test each_client` uses other clients.
-    let mut dice = Dice(std::env::var("SEED").map_or(0, |seed| seed.parse().unwrap()));
+    let mut dice = Dice::new();
     let answers = Role::ALL.map(|_| Mutex::new(Vec::new()));
     let world = &world;
     let clients = (0..100).map(|client| {

@@ -396,8 +396,8 @@ async fn a_download_that_ends_when_nobody_wants_it_is_complete_or_gone() {
 
 /// Random orders, failures of the site, new commits, and new starts of the server.
 #[tokio::test]
-async fn a_storm_ends_with_correct_files() {
-    let mut dice = Dice(std::env::var("SEED").map_or(1, |seed| seed.parse().unwrap()));
+async fn random_orders_end_with_correct_files() {
+    let mut dice = Dice::new();
     let (mut world, site) = world().await;
     let models = ["org/one", "org/two"];
     for model in models {

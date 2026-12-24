@@ -11,6 +11,11 @@ const QWEN: &str = "mlx-community/Qwen3.6-35B-A3B-8bit";
 pub struct Dice(pub u64);
 
 impl Dice {
+    /// The start for a random test. `SEED=7 cargo test random` does other things than `cargo test`.
+    pub fn new() -> Dice {
+        Dice(std::env::var("SEED").map_or(1, |seed| seed.parse().unwrap()))
+    }
+
     /// A number below `count`.
     pub fn roll(&mut self, count: usize) -> usize {
         self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);

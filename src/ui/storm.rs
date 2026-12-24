@@ -142,14 +142,13 @@ fn does(text: &str, order: &Order) -> bool {
 /// No input stops the screen, and it acts only on a model that is in the picture.
 #[test]
 fn random_sessions_do_only_what_the_screen_shows() {
-    let count = std::env::var("SESSIONS").map_or(25, |count| count.parse().unwrap());
-    std::thread::scope(|scope| (1..11).map(|seed| scope.spawn(move || sessions(seed, count))).for_each(drop));
+    let first = Dice::new().0 * 10;
+    std::thread::scope(|scope| (first..first + 10).for_each(|seed| drop(scope.spawn(move || sessions(Dice(seed))))));
 }
 
-fn sessions(seed: u64, count: usize) {
-    let mut dice = Dice(seed);
+fn sessions(mut dice: Dice) {
     let colors = [None, Some((Rgb(220, 220, 220), Rgb(21, 25, 31))), Some((Rgb(34, 34, 34), Rgb(255, 255, 255)))];
-    for _ in 0..count {
+    for _ in 0..25 {
         let mut config = Config::default();
         config.motion = dice.roll(2) == 0;
         // The clipboard belongs to the user.
