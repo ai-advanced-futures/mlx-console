@@ -155,7 +155,16 @@ $ cargo test
 ```
 
 The tests start the real program with small test models, a test copy of the Hugging Face API, and a
-test terminal. They do not need a network connection or a large model.
+test terminal. They do not need a network connection or a large model. macOS does not let a test send a
+signal to another program, so the tests cannot stop your apps.
+
+To run the tests of one part, add its name: `apply`, `downloads`, `models`, `requests`, `screen`, or
+`settings`. To search for rare errors, give the random tests a number:
+
+```
+$ cargo test requests::
+$ SEED=7 cargo test random
+```
 
 To use the screen from a script and take a picture of it, run the `stage` example:
 
