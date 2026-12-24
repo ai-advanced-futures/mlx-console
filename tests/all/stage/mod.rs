@@ -13,7 +13,7 @@ use proto::{Order, Reply, Role, State};
 use serde_json::{Value, json};
 use std::ffi::{CStr, c_char};
 use std::fs::{self, File};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -222,19 +222,14 @@ impl World {
         (answer.status().as_u16(), serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap_or_default())
     }
 
-    /// The model programs that run for this world.
+    /// The model programs that run for this world. Each one writes its process id into a folder.
     pub fn programs(&self) -> Vec<u32> {
-        let run = |name: &str, words: &[&str]| {
-            String::from_utf8_lossy(&Command::new(name).args(words).output().unwrap().stdout).trim().to_string()
-        };
-        let all = run("/usr/bin/pgrep", &["-f", "fake_program --exact"]).replace('\n', ",");
-        if all.is_empty() {
-            return Vec::new();
-        }
-        let home = self.home.path().display().to_string();
-        let list = run("/bin/ps", &["-E", "-ww", "-o", "pid=,command=", "-p", &all]);
-        let mine = list.lines().filter(|line| line.contains(&home));
-        mine.filter_map(|line| line.split_whitespace().next()?.parse().ok()).collect()
+        let names = fs::read_dir(self.path("programs")).into_iter().flatten();
+        let all = names.filter_map(|name| name.ok()?.file_name().to_str()?.parse().ok());
+        // The signal 0 only looks for the process.
+        let mut programs: Vec<u32> = all.filter(|process| signal(*process as i32, 0)).collect();
+        programs.sort();
+        programs
     }
 }
 
@@ -298,6 +293,16 @@ impl Link {
         self.state.clone()
     }
 
+    /// Waits until the server did all orders of this link. It answers this one after their state.
+    pub async fn settle(&mut self) {
+        self.order(Order::Log { role: Some(Role::System1) }).await;
+        let answer = async {
+            while !matches!(self.reply().await.expect("the server must not end"), Reply::Log { fresh: true, .. }) {}
+        };
+        tokio::time::timeout(Duration::from_secs(20), answer).await.expect("the server must do the orders");
+        self.order(Order::Log { role: None }).await;
+    }
+
     pub async fn choose(&mut self, role: Role, model: &str) {
         self.order(Order::Choose { role, model: Some(model.into()) }).await;
         let is_ready = |state: &State| {
@@ -314,14 +319,19 @@ pub fn http() -> reqwest::Client {
 /// A port that no other test uses. macOS gives the ports from 49152 to all connections, so they are not safe.
 pub fn free_port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    // Each test program has 300 ports. The first one stays open, so another test program takes other ones.
+    // Each test program has 300 ports, two or more for each test. A port that is free at this moment can belong
+    // to a test that starts its server again. The first port stays open, so another program takes other ones.
     static FIRST: LazyLock<TcpListener> = LazyLock::new(|| {
         let mut places = (20_000..35_000).step_by(300);
         places.find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok()).unwrap()
     });
     let first = FIRST.local_addr().unwrap().port();
-    let mut ports = (0..299).map(|_| first + 1 + NEXT.fetch_add(1, Relaxed) % 299);
-    ports.find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok()).unwrap()
+    let mut ports = (0..299).map(|_| NEXT.fetch_add(1, Relaxed)).map(|next| {
+        assert!(next < 299, "the tests need more ports");
+        first + 1 + next
+    });
+    // A look must not open the port, because a program that starts at this moment gets a copy of it.
+    ports.find(|port| TcpStream::connect(("127.0.0.1", *port)).is_err()).unwrap()
 }
 
 /// Waits until the check is true.

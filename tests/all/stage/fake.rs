@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -20,6 +20,8 @@ struct Behavior {
     fail: Option<String>,
     /// The time for one decision.
     decide_ms: u64,
+    /// A decision about this text waits for the file `go` in the model folder.
+    hold_on: Option<String>,
     /// Tokens each second.
     speed: u64,
     /// The program ends when a request contains this text.
@@ -37,6 +39,9 @@ pub fn run() {
     let Ok(words) = std::env::var("FAKE_PROGRAM") else { return };
     // Python also stops at once when its working folder is gone.
     std::env::current_dir().expect("the working folder is there");
+    let programs = PathBuf::from(std::env::var("HOME").unwrap()).join("programs");
+    std::fs::create_dir_all(&programs).unwrap();
+    std::fs::write(programs.join(std::process::id().to_string()), "").unwrap();
     let words: Vec<&str> = words.split(' ').collect();
     if words == ["child"] {
         thread::sleep(Duration::from_secs(600));
@@ -58,12 +63,12 @@ pub fn run() {
     if !words[0].ends_with("system1.py") {
         chat(&address, behavior);
     } else {
-        decisions(&address, behavior, option("--name").unwrap());
+        decisions(&address, behavior, option("--name").unwrap(), &folder);
     }
 }
 
 /// Opens its port after the model loads, and answers one call at a time.
-fn decisions(address: &str, behavior: Behavior, name: &str) {
+fn decisions(address: &str, behavior: Behavior, name: &str, folder: &Path) {
     thread::sleep(Duration::from_millis(behavior.load_ms));
     if let Some(reason) = &behavior.fail {
         println!("Traceback (most recent call last):\n{reason}");
@@ -78,15 +83,23 @@ fn decisions(address: &str, behavior: Behavior, name: &str) {
         }
         crash(&behavior, &body);
         thread::sleep(Duration::from_millis(behavior.decide_ms));
+        while behavior.hold_on.as_ref().is_some_and(|text| body.contains(text)) && !folder.join("go").exists() {
+            thread::sleep(Duration::from_millis(5));
+        }
         let ask: Value = serde_json::from_str(&body).unwrap();
-        println!("asked: {}", ask["state"].as_str().unwrap_or_default().chars().take(20).collect::<String>());
+        let about: String = ask["state"].as_str().unwrap_or_default().chars().take(20).collect();
+        println!("asked: {about}");
         match ask["questions"].as_object() {
             Some(questions) if !questions.is_empty() => {
                 let answers: serde_json::Map<_, _> =
                     questions.keys().map(|key| (key.clone(), json!({"type": "noul", "noul": 0.9}))).collect();
                 let usage = json!({"input_tokens": 12, "output_tokens": 0, "latency_ms": behavior.decide_ms});
                 let model = ask["model"].as_str().unwrap_or(name);
-                answer(&mut connection, 200, json!({"model": model, "answers": answers, "usage": usage}));
+                answer(
+                    &mut connection,
+                    200,
+                    json!({"model": model, "about": about, "answers": answers, "usage": usage}),
+                );
             }
             _ => answer(&mut connection, 400, json!({"error": {"message": "at least one question is required"}})),
         }
@@ -144,7 +157,10 @@ fn write_text(connection: &mut TcpStream, ask: &Value, behavior: &Behavior) -> s
     let pause = Duration::from_micros(1_000_000 / behavior.speed.max(1));
     let usage = json!({"prompt_tokens": 20, "completion_tokens": count, "total_tokens": 20 + count});
     // Python puts a space after each colon, and so does this program.
-    let start = |kind: &str| format!(r#"{{"id": "1", "object": "{kind}", "model": "default_model", "created": 5, "#);
+    // The answer has the name of the user, so a test sees whose answer it is.
+    let user = ask["user"].as_str().unwrap_or("1");
+    let start =
+        |kind: &str| format!(r#"{{"id": "{user}", "object": "{kind}", "model": "default_model", "created": 5, "#);
     if ask["stream"] != true {
         thread::sleep(pause * count as u32);
         let message = r#"{"index": 0, "finish_reason": "stop", "message": {"content": "hi"}}"#;
